@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = ["crates/sentinel-proto", "crates/sentinel", "crates/sentinel-brain-stub"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MPL-2.0"
+publish = false
+
+[workspace.dependencies]
+sentinel-proto = { path = "crates/sentinel-proto" }
+sentinel-brain-stub = { path = "crates/sentinel-brain-stub" }
+anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "2"
+getrandom = "0.2"
+hex = "0.4"
+hmac = "0.12"
+humantime = "2"
+humantime-serde = "1"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
+mail-parser = "0.11"
+minisign-verify = "0.3"
+redb = "2"
+regex = "1"
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "time", "process", "io-util", "signal", "sync", "fs"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+ulid = "1"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
+strip = true
+
+# Crypto in tests (SLH-DSA config signatures) is very slow unoptimised.
+[profile.dev.package."*"]
+opt-level = 2

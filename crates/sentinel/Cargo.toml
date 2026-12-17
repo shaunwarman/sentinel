@@ -1,0 +1,40 @@
+[package]
+name = "sentinel"
+description = "Local monitoring agent: detects on the host, emails signed incident reports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sentinel-proto.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hmac.workspace = true
+humantime.workspace = true
+humantime-serde.workspace = true
+lettre.workspace = true
+minisign-verify.workspace = true
+redb.workspace = true
+regex.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ulid.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+minisign = "0.11"
+sentinel-brain-stub.workspace = true
+tempfile.workspace = true

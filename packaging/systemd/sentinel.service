@@ -1,0 +1,44 @@
+[Unit]
+Description=Sentinel local monitoring agent
+Documentation=https://github.com/forwardemail/sentinel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/sentinel run --config /etc/sentinel/sentinel.toml --pubkey /etc/sentinel/minisign.pub --state-dir /var/lib/sentinel
+ExecReload=/bin/kill -HUP $MAINPID
+User=sentinel
+Group=sentinel
+SupplementaryGroups=systemd-journal adm
+StateDirectory=sentinel
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/sentinel
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+LoadCredential=smtp:/etc/sentinel/secrets/smtp
+LoadCredential=signing:/etc/sentinel/secrets/signing.key
+LoadCredential=redact:/etc/sentinel/secrets/redact.key
+MemoryMax=128M
+CPUQuota=10%
+Nice=10
+IOWeight=10
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

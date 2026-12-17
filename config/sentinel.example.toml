@@ -1,0 +1,45 @@
+# /etc/sentinel/sentinel.toml (signed: sentinel.toml.minisig)
+host = "mx2"
+role = ["mx", "smtp-out"]
+# shadow: every message carries X-Sentinel-Mode: shadow and a [SHADOW] subject
+# prefix so the ops mailbox files it in Shadow. Switch to "live" after review.
+mode = "shadow"
+
+[transport.smtp]
+server = "smtp.forwardemail.net:465"
+from = "sentinel+mx2@ops.example"
+to = "alerts@ops.example"
+
+[transport.fallback]
+https = "https://brain.tailnet.ts.net/ingest"
+ntfy = "https://ntfy.ops.example/sentinel-crit"
+heartbeat_url = "https://hc.example/ping/<uuid>"
+
+[sources.journald]
+units = ["forward-email-smtp", "forward-email-mx", "forward-email-imap"]
+
+[checks.smtp]
+targets = ["127.0.0.1:25", "127.0.0.1:465", "127.0.0.1:587"]
+every = "60s"
+
+[checks.dnsbl]
+ips = ["203.0.113.10", "2001:db8::10"]
+lists = ["zen.dq.spamhaus.net", "b.barracudacentral.org"]
+every = "30m"
+
+[[rules]]
+name = "queue-age"
+series = "smtp.queue.oldest_seconds"
+warn = 900
+crit = 3600
+for = "2m"
+title = "Outbound queue is old"
+transport_sensitive = true
+
+[redact]
+keep_ips = ["203.0.113.10", "2001:db8::10"]
+
+[limits]
+emails_per_hour = 30
+outbox_max = "64MB"
+deploy_window_file = "/run/forward-email/deploying"

@@ -1,0 +1,27 @@
+# Local development: writes mail to ./dev/maildir, keeps state in ./dev/state.
+# Run: cargo run -p sentinel -- run --config config/sentinel.dev.toml --allow-unsigned-config
+host = "devbox"
+mode = "shadow"
+state_dir = "dev/state"
+secrets_dir = "dev/secrets"
+
+[transport.maildir]
+path = "dev/maildir"
+from = "sentinel+devbox@ops.example"
+to = "alerts@ops.example"
+
+[sources.proc]
+mounts = ["/"]
+every = "10s"
+
+# Fires on most laptops so the whole pipeline can be watched end to end.
+[[rules]]
+name = "disk-usage-dev"
+series = "disk.used_ratio"
+warn = 0.01
+for = "20s"
+title = "Disk usage (dev demo rule)"
+
+[limits]
+group_wait = "10s"
+heartbeat_email_every = "2m"
