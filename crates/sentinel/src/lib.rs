@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod checks;
 pub mod collect;
 pub mod config;
 pub mod detect;

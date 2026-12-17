@@ -1,8 +1,10 @@
-//! M0 brain stub: verify Sentinel mail the way the brain box will, and print it.
+//! Brain stub: verify Sentinel messages the way the brain box will, and print them.
 //!
 //! Checks, in order: MIME parts present; payload parses against the schema;
 //! a key for the payload's host is in the allowlist; the signature verifies;
 //! `sent_at` is within the allowed skew; the sequence number is not a replay.
+//! Mail and the HTTPS fallback carry the same signed bytes and share one
+//! sequence state, so a crit that arrives both ways is accepted once.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -11,6 +13,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use base64::Engine as _;
 use mail_parser::{MessageParser, MimeHeaders};
 use sentinel_proto::{Envelope, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -21,6 +24,35 @@ pub use sentinel_proto;
 /// Crit can overtake held warn/info (rate cap, fallback path), so a strict
 /// high-water mark would reject legitimate late mail.
 pub const SEQ_WINDOW: u64 = 4096;
+
+/// Why a message was not accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rejection {
+    /// Valid but already seen: expected when a crit arrives over HTTPS and by mail.
+    Duplicate(String),
+    /// Unsigned, forged, malformed, stale, or a replay outside the window.
+    Invalid(String),
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Rejection::Duplicate(s) | Rejection::Invalid(s) => f.write_str(s),
+        }
+    }
+}
+
+impl From<String> for Rejection {
+    fn from(s: String) -> Self {
+        Rejection::Invalid(s)
+    }
+}
+
+impl From<&str> for Rejection {
+    fn from(s: &str) -> Self {
+        Rejection::Invalid(s.to_string())
+    }
+}
 
 pub struct KeyStore {
     keys: HashMap<String, VerifyingKey>,
@@ -64,6 +96,27 @@ impl KeyStore {
     }
 }
 
+/// Body of the HTTPS fallback POST: the same signed bytes the mail carries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestBody {
+    pub payload: String,
+    pub sig: String,
+}
+
+impl IngestBody {
+    pub fn decode(&self) -> Result<(Vec<u8>, Vec<u8>), Rejection> {
+        let b = base64::engine::general_purpose::STANDARD;
+        let p = b
+            .decode(&self.payload)
+            .map_err(|e| Rejection::Invalid(format!("payload: {e}")))?;
+        let s = b
+            .decode(&self.sig)
+            .map_err(|e| Rejection::Invalid(format!("sig: {e}")))?;
+        Ok((p, s))
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct HostSeq {
     pub high: u64,
@@ -93,7 +146,7 @@ impl SeqState {
     }
 
     /// Would this seq be accepted? Does not record it.
-    pub fn check(&self, host: &str, seq: u64) -> Result<(), String> {
+    pub fn check(&self, host: &str, seq: u64) -> Result<(), Rejection> {
         let Some(h) = self.hosts.get(host) else {
             return Ok(());
         };
@@ -101,10 +154,13 @@ impl SeqState {
             return Ok(());
         }
         if seq + SEQ_WINDOW <= h.high {
-            return Err(format!("seq {seq} is too old (highest seen {})", h.high));
+            return Err(Rejection::Invalid(format!(
+                "seq {seq} is too old (highest seen {})",
+                h.high
+            )));
         }
         if h.recent.contains(&seq) {
-            return Err(format!("seq {seq} already seen (replay or duplicate)"));
+            return Err(Rejection::Duplicate(format!("seq {seq} already seen")));
         }
         Ok(())
     }
@@ -137,10 +193,10 @@ impl Verifier<'_> {
         raw: &[u8],
         seqs: &mut SeqState,
         now: SystemTime,
-    ) -> Result<Verified, String> {
+    ) -> Result<Verified, Rejection> {
         let msg = MessageParser::default()
             .parse(raw)
-            .ok_or("not a MIME message")?;
+            .ok_or(Rejection::from("not a MIME message"))?;
         let mut payload = None;
         let mut sig = None;
         for part in &msg.parts {
@@ -155,8 +211,8 @@ impl Verifier<'_> {
                 sig = Some(part.contents().to_vec());
             }
         }
-        let payload = payload.ok_or("no sentinel.json part")?;
-        let sig = sig.ok_or("no sentinel.sig part")?;
+        let payload = payload.ok_or(Rejection::from("no sentinel.json part"))?;
+        let sig = sig.ok_or(Rejection::from("no sentinel.sig part"))?;
         let shadow = msg
             .header_raw("X-Sentinel-Mode")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("shadow"));
@@ -167,7 +223,8 @@ impl Verifier<'_> {
                     "X-Sentinel-Host {:?} does not match signed host {:?}",
                     h.trim(),
                     envelope.agent.host
-                ));
+                )
+                .into());
             }
         }
         seqs.record(&envelope.agent.host, envelope.seq);
@@ -186,7 +243,7 @@ impl Verifier<'_> {
         sig: &[u8],
         seqs: &mut SeqState,
         now: SystemTime,
-    ) -> Result<Envelope, String> {
+    ) -> Result<Envelope, Rejection> {
         let env = self.check_parts(payload, sig, seqs, now)?;
         seqs.record(&env.agent.host, env.seq);
         Ok(env)
@@ -200,21 +257,21 @@ impl Verifier<'_> {
         sig: &[u8],
         seqs: &SeqState,
         now: SystemTime,
-    ) -> Result<Envelope, String> {
+    ) -> Result<Envelope, Rejection> {
         if payload.len() > sentinel_proto::MAX_MESSAGE_BYTES {
             return Err("payload over size cap".into());
         }
         let env: Envelope =
             serde_json::from_slice(payload).map_err(|e| format!("payload fails schema: {e}"))?;
         if env.v != sentinel_proto::VERSION {
-            return Err(format!("unsupported payload version {}", env.v));
+            return Err(format!("unsupported payload version {}", env.v).into());
         }
         let key = self
             .keys
             .keys
             .get(&env.agent.host)
             .ok_or_else(|| format!("no key for host {:?}", env.agent.host))?;
-        sentinel_proto::verify(key, payload, sig).map_err(|e| e.to_string())?;
+        sentinel_proto::verify(key, payload, sig).map_err(|e| Rejection::Invalid(e.to_string()))?;
         let sent =
             humantime::parse_rfc3339(&env.sent_at).map_err(|e| format!("bad sent_at: {e}"))?;
         let skew = now
@@ -226,7 +283,8 @@ impl Verifier<'_> {
                 "sent_at {} is {}s from our clock",
                 env.sent_at,
                 skew.as_secs()
-            ));
+            )
+            .into());
         }
         seqs.check(&env.agent.host, env.seq)?;
         Ok(env)
@@ -242,12 +300,32 @@ mod tests {
         let mut s = SeqState::default();
         assert!(s.check("a", 5).is_ok());
         s.record("a", 5);
-        assert!(s.check("a", 5).is_err());
+        assert!(matches!(s.check("a", 5), Err(Rejection::Duplicate(_))));
         assert!(s.check("a", 4).is_ok(), "late but unseen is accepted");
         s.record("a", 4);
         assert!(s.check("a", 4).is_err());
         s.record("a", 10_000);
-        assert!(s.check("a", 5).is_err(), "outside window");
+        assert!(
+            matches!(s.check("a", 5), Err(Rejection::Invalid(_))),
+            "outside window"
+        );
         assert!(s.check("b", 1).is_ok());
+    }
+
+    #[test]
+    fn ingest_body_decodes() {
+        let b = IngestBody {
+            payload: "e30=".into(),
+            sig: "e30=".into(),
+        };
+        let (p, s) = b.decode().unwrap();
+        assert_eq!(p, b"{}");
+        assert_eq!(s, b"{}");
+        assert!(IngestBody {
+            payload: "!".into(),
+            sig: "".into()
+        }
+        .decode()
+        .is_err());
     }
 }

@@ -16,9 +16,14 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
+use crate::collect::files::FileTailer;
+use crate::collect::hardware::HardwareCollector;
 use crate::collect::journald::Journald;
 use crate::collect::procfs::{self, ProcCollector};
+use crate::collect::systemd::SystemdCollector;
+use crate::collect::{Gauges, Intake};
 use crate::config::{ConfigSource, LoadedConfig, Mode};
+use crate::detect::pattern::PatternDetector;
 use crate::detect::rule::RuleDetector;
 use crate::event::{Event, Level};
 use crate::incident::{Book, EmitKind, Incident, IncidentBuilder, Timing};
@@ -34,21 +39,26 @@ const TICK: Duration = Duration::from_secs(10);
 const SAMPLE_RING: usize = 500;
 const CONTEXT_WINDOW: i64 = 15 * 60;
 const EVENT_QUEUE: usize = 4096;
+const HARDWARE_EVERY: i64 = 60;
 
 pub struct Options {
     pub source: ConfigSource,
     pub state_dir: PathBuf,
 }
 
-struct Collector {
-    task: JoinHandle<()>,
+/// Every background task that a config reload restarts: log sources, the
+/// D-Bus poller and active checks. They share one stop signal.
+struct Workers {
+    tasks: Vec<JoinHandle<()>>,
     stop: watch::Sender<bool>,
 }
 
-impl Collector {
+impl Workers {
     async fn stop(self) {
         let _ = self.stop.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        for t in self.tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+        }
     }
 }
 
@@ -63,11 +73,15 @@ struct Agent {
     send_cfg: watch::Sender<Arc<SendConfig>>,
     hb_url: Arc<Mutex<Option<String>>>,
     ev_tx: mpsc::Sender<Event>,
-    journald: Option<Collector>,
+    workers: Option<Workers>,
+    gauges: Gauges,
     metrics: MetricStore,
     proc: ProcCollector,
     last_proc: i64,
+    hardware: HardwareCollector,
+    last_hw: i64,
     rules: RuleDetector,
+    patterns: PatternDetector,
     incidents: IncidentBuilder,
     samples: VecDeque<(i64, String)>,
     log_counts: HashMap<(String, Level), u64>,
@@ -104,6 +118,14 @@ fn send_config(l: &LoadedConfig, s: &Secrets, info: AgentInfo) -> Result<SendCon
         info,
         c.mode == Mode::Shadow,
     )
+}
+
+fn hardware(c: &crate::config::Config) -> HardwareCollector {
+    HardwareCollector {
+        proc_root: PathBuf::from("/proc"),
+        sysfs: c.sources.hardware.sysfs.clone(),
+        root_facts: c.sources.hardware.root_facts_dir.clone(),
+    }
 }
 
 fn load_book(path: &Path) -> Book {
@@ -166,8 +188,12 @@ pub async fn run(opts: Options) -> Result<()> {
     let mut agent = Agent {
         incidents: IncidentBuilder::with_book(&cfg.host, timing(&cfg), load_book(&book_path)),
         rules: RuleDetector::new(cfg.rule_specs()),
+        patterns: PatternDetector::new(cfg.pattern_specs())?,
         proc: ProcCollector::new(cfg.sources.proc.mounts.clone()),
         last_proc: 0,
+        hardware: hardware(&cfg),
+        last_hw: 0,
+        gauges: Gauges::default(),
         metrics: MetricStore::default(),
         samples: VecDeque::new(),
         log_counts: HashMap::new(),
@@ -176,7 +202,7 @@ pub async fn run(opts: Options) -> Result<()> {
         next_heartbeat: now + cfg.limits.heartbeat_email_every.as_secs() as i64,
         last_lines_dropped: 0,
         next_drop_report: now,
-        journald: None,
+        workers: None,
         opts,
         loaded,
         info,
@@ -188,23 +214,17 @@ pub async fn run(opts: Options) -> Result<()> {
         hb_url,
         ev_tx,
     };
-    agent.start_collectors()?;
+    agent.start_workers()?;
 
-    let unchecked = !agent.loaded.config.checks.is_empty();
-    agent.status(
-        "start",
-        Severity::Info,
-        &format!(
-            "Sentinel {VERSION} started in {:?} mode with {} rule(s).{}",
-            agent.loaded.config.mode,
-            agent.loaded.config.rule_specs().len(),
-            if unchecked {
-                " Active checks are configured but not implemented in this build (M1)."
-            } else {
-                ""
-            },
-        ),
+    let c = agent.cfg();
+    let detail = format!(
+        "Sentinel {VERSION} started in {:?} mode: {} rule(s), {} log pattern(s), {} watched unit(s).",
+        c.mode,
+        c.rule_specs().len(),
+        c.pattern_specs().len(),
+        c.watched_units().len(),
     );
+    agent.status("start", Severity::Info, &detail);
     if let Some(why) = rejected {
         tracing::error!(%why, "configured file rejected; running the last good config");
         agent.status(
@@ -233,8 +253,8 @@ pub async fn run(opts: Options) -> Result<()> {
     tracing::info!("shutting down");
     agent.status("stop", Severity::Info, "Sentinel stopping (signal).");
     agent.persist_incidents();
-    if let Some(j) = agent.journald.take() {
-        j.stop().await;
+    if let Some(w) = agent.workers.take() {
+        w.stop().await;
     }
     let _ = shutdown_tx.send(true);
     agent.notify.notify_one();
@@ -252,29 +272,64 @@ impl Agent {
         &self.loaded.config
     }
 
-    fn start_collectors(&mut self) -> Result<()> {
-        let Some(j) = self.cfg().sources.journald.clone() else {
-            return Ok(());
-        };
+    fn intake(&self, redactor: &Arc<Redactor>) -> Intake {
+        let l = &self.cfg().limits;
+        Intake::new(
+            redactor.clone(),
+            self.stats.clone(),
+            self.ev_tx.clone(),
+            l.line_max_bytes,
+            l.lines_per_sec,
+        )
+    }
+
+    fn start_workers(&mut self) -> Result<()> {
+        let c = self.cfg().clone();
         let redactor = Arc::new(Redactor::new(
             self.secrets.redact.clone(),
-            &self.cfg().redact.keep_ips,
+            &c.redact.keep_ips,
         )?);
         let (stop, stop_rx) = watch::channel(false);
-        let collector = Journald {
-            journalctl: j.journalctl,
-            units: j.units,
-            cursor_file: self.opts.state_dir.join("journal.cursor"),
-            line_max: self.cfg().limits.line_max_bytes,
-            lines_per_sec: self.cfg().limits.lines_per_sec,
-            redactor,
-            stats: self.stats.clone(),
-            tx: self.ev_tx.clone(),
-        };
-        self.journald = Some(Collector {
-            task: tokio::spawn(collector.run(stop_rx)),
-            stop,
-        });
+        let mut tasks = Vec::new();
+        if let Some(j) = &c.sources.journald {
+            let mut sources: Vec<(Vec<String>, &str)> = Vec::new();
+            if !j.units.is_empty() {
+                sources.push((
+                    j.units.iter().map(|u| format!("--unit={u}")).collect(),
+                    "journal.cursor",
+                ));
+            }
+            if j.kernel {
+                sources.push((vec!["--dmesg".into()], "journal-kernel.cursor"));
+            }
+            for (selectors, cursor) in sources {
+                let collector = Journald {
+                    journalctl: j.journalctl.clone(),
+                    selectors,
+                    cursor_file: self.opts.state_dir.join(cursor),
+                    intake: self.intake(&redactor),
+                };
+                tasks.push(tokio::spawn(collector.run(stop_rx.clone())));
+            }
+        }
+        if !c.sources.files.is_empty() {
+            let t = FileTailer::new(
+                c.sources.files.clone(),
+                self.opts.state_dir.join("file-offsets.json"),
+                self.intake(&redactor),
+            );
+            tasks.push(tokio::spawn(t.run(stop_rx.clone())));
+        }
+        if c.sources.systemd.enabled {
+            let s = SystemdCollector {
+                units: c.watched_units(),
+                every: c.sources.systemd.every,
+                gauges: self.gauges.clone(),
+            };
+            tasks.push(tokio::spawn(s.run(stop_rx.clone())));
+        }
+        tasks.extend(crate::checks::spawn(&c.checks, &self.gauges, &stop_rx));
+        self.workers = Some(Workers { tasks, stop });
         Ok(())
     }
 
@@ -283,14 +338,15 @@ impl Agent {
             .log_counts
             .entry((ev.unit.clone(), ev.level))
             .or_default() += 1;
-        if ev.level >= Level::Warn {
+        let ts = ev
+            .ts
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let matched = self.patterns.observe(&ev, ts.max(now_unix() - 1));
+        if ev.level >= Level::Warn || matched {
             if self.samples.len() == SAMPLE_RING {
                 self.samples.pop_front();
             }
-            let ts = ev
-                .ts
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
             self.samples
                 .push_back((ts, format!("{} {}: {}", ev.unit, ev.level.as_str(), ev.msg)));
         }
@@ -317,8 +373,14 @@ impl Agent {
             self.proc.collect(&mut self.metrics, now);
             self.last_proc = now;
         }
+        if self.cfg().sources.hardware.enabled && now - self.last_hw >= HARDWARE_EVERY {
+            self.hardware.collect(&mut self.metrics, now);
+            self.last_hw = now;
+        }
+        self.gauges.flush(&mut self.metrics, now);
 
-        let signals = self.rules.evaluate(&self.metrics, now);
+        let mut signals = self.rules.evaluate(&self.metrics, now);
+        signals.extend(self.patterns.evaluate(now));
         self.incidents.observe(&signals, now);
         for emit in self.incidents.tick(now) {
             self.send_incident(emit.kind, &emit.incident, now);
@@ -583,6 +645,11 @@ impl Agent {
             tracing::warn!(old = %old.config.host, new = %c.host, "host name changed");
         }
         self.rules.set_rules(c.rule_specs());
+        match PatternDetector::new(c.pattern_specs()) {
+            Ok(p) => self.patterns = p,
+            Err(e) => tracing::error!(error = %e, "patterns rejected; keeping the previous ones"),
+        }
+        self.hardware = hardware(&c);
         self.incidents.timing = timing(&c);
         self.proc.set_mounts(c.sources.proc.mounts.clone());
         self.outbox.lock().expect("outbox lock").set_limits(
@@ -590,11 +657,11 @@ impl Agent {
             c.limits.outbox_max_age.as_secs() as i64,
         );
         *self.hb_url.lock().expect("hb url lock") = c.transport.fallback.heartbeat_url.clone();
-        if let Some(j) = self.journald.take() {
-            j.stop().await;
+        if let Some(w) = self.workers.take() {
+            w.stop().await;
         }
-        if let Err(e) = self.start_collectors() {
-            tracing::error!(error = %e, "cannot restart collectors");
+        if let Err(e) = self.start_workers() {
+            tracing::error!(error = %e, "cannot restart collectors and checks");
         }
         self.status(
             "config_change",

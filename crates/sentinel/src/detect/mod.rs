@@ -2,6 +2,7 @@
 //! M0 ships the rule detector; baseline, template, absence and change
 //! detectors arrive in M1/M2 and emit the same type.
 
+pub mod pattern;
 pub mod rule;
 
 use std::time::Duration;

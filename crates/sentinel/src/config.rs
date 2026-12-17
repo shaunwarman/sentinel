@@ -36,27 +36,22 @@ pub struct Config {
     pub role: Vec<String>,
     #[serde(default)]
     pub mode: Mode,
-    #[serde(default = "default_state_dir")]
-    pub state_dir: PathBuf,
     /// Overrides `$CREDENTIALS_DIRECTORY` and `/etc/sentinel/secrets`.
     #[serde(default)]
     pub secrets_dir: Option<PathBuf>,
     pub transport: TransportConfig,
     #[serde(default)]
     pub sources: SourcesConfig,
-    /// Active checks arrive in M1; parsed loosely so the documented config loads.
     #[serde(default)]
-    pub checks: BTreeMap<String, toml::Value>,
+    pub checks: ChecksConfig,
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
+    #[serde(default)]
+    pub patterns: Vec<PatternConfig>,
     #[serde(default)]
     pub redact: RedactConfig,
     #[serde(default)]
     pub limits: Limits,
-}
-
-fn default_state_dir() -> PathBuf {
-    PathBuf::from("/var/lib/sentinel")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -104,6 +99,13 @@ pub struct SourcesConfig {
     pub journald: Option<JournaldConfig>,
     #[serde(default)]
     pub proc: ProcConfig,
+    /// Log files for apps that don't log to journald.
+    #[serde(default)]
+    pub files: Vec<FileSourceConfig>,
+    #[serde(default)]
+    pub systemd: SystemdConfig,
+    #[serde(default)]
+    pub hardware: HardwareConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,6 +114,232 @@ pub struct JournaldConfig {
     pub units: Vec<String>,
     #[serde(default = "default_journalctl")]
     pub journalctl: PathBuf,
+    /// Also follow the kernel log (OOM kills, hardware errors).
+    #[serde(default = "yes")]
+    pub kernel: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// One JSON object per line (Node apps).
+    Json,
+    /// syslog-style text.
+    #[default]
+    Plain,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSourceConfig {
+    pub path: PathBuf,
+    /// Name the events carry, as a systemd unit would.
+    pub unit: String,
+    #[serde(default)]
+    pub format: LogFormat,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemdConfig {
+    /// Watched in addition to the journald units.
+    #[serde(default)]
+    pub units: Vec<String>,
+    #[serde(default = "default_systemd_every", with = "humantime_serde")]
+    pub every: Duration,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn default_systemd_every() -> Duration {
+    Duration::from_secs(30)
+}
+
+impl Default for SystemdConfig {
+    fn default() -> Self {
+        Self {
+            units: Vec::new(),
+            every: default_systemd_every(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Where the root oneshot timer writes SMART/NVMe JSON.
+    #[serde(default = "default_root_facts")]
+    pub root_facts_dir: PathBuf,
+    #[serde(default = "default_sysfs")]
+    pub sysfs: PathBuf,
+}
+
+fn default_root_facts() -> PathBuf {
+    PathBuf::from("/var/lib/sentinel/root-facts")
+}
+
+fn default_sysfs() -> PathBuf {
+    PathBuf::from("/sys")
+}
+
+impl Default for HardwareConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            root_facts_dir: default_root_facts(),
+            sysfs: default_sysfs(),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ checks
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChecksConfig {
+    pub smtp: Option<ProbeConfig>,
+    pub imap: Option<ProbeConfig>,
+    pub pop3: Option<ProbeConfig>,
+    pub tls: Option<TlsCheckConfig>,
+    pub dnsbl: Option<DnsblConfig>,
+    pub clock: Option<ClockConfig>,
+    #[serde(default)]
+    pub http_json: Vec<HttpJsonConfig>,
+}
+
+impl ChecksConfig {
+    pub fn is_empty(&self) -> bool {
+        self.smtp.is_none()
+            && self.imap.is_none()
+            && self.pop3.is_none()
+            && self.tls.is_none()
+            && self.dnsbl.is_none()
+            && self.clock.is_none()
+            && self.http_json.is_empty()
+    }
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+fn d60() -> Duration {
+    secs(60)
+}
+fn d10() -> Duration {
+    secs(10)
+}
+fn d30() -> Duration {
+    secs(30)
+}
+fn d5m() -> Duration {
+    secs(300)
+}
+fn d30m() -> Duration {
+    secs(1800)
+}
+fn d1h() -> Duration {
+    secs(3600)
+}
+fn d10m() -> Duration {
+    secs(600)
+}
+
+/// SMTP, IMAP or POP3 probe.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeConfig {
+    /// host:port. 465/993/995 use implicit TLS; other ports plain then STARTTLS.
+    pub targets: Vec<String>,
+    #[serde(default = "d60", with = "humantime_serde")]
+    pub every: Duration,
+    #[serde(default = "d10", with = "humantime_serde")]
+    pub timeout: Duration,
+    /// Name the certificate must match; also sent as SNI. Unset: chain is not verified,
+    /// only expiry is recorded.
+    pub server_name: Option<String>,
+    /// For plain ports: require STARTTLS to be offered and to succeed.
+    #[serde(default = "yes")]
+    pub require_starttls: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsCheckConfig {
+    /// PEM certificate files to read for expiry.
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    /// host:port endpoints speaking TLS directly (e.g. HTTPS on 443).
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    pub server_name: Option<String>,
+    #[serde(default = "d1h", with = "humantime_serde")]
+    pub every: Duration,
+    #[serde(default = "d10", with = "humantime_serde")]
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsblConfig {
+    pub ips: Vec<String>,
+    pub lists: Vec<String>,
+    #[serde(default = "d30m", with = "humantime_serde")]
+    pub every: Duration,
+    /// Resolvers to ask (ip or ip:port). Empty: the system's. Spamhaus refuses
+    /// queries from large public resolvers, so point this at a local one.
+    #[serde(default)]
+    pub nameservers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockConfig {
+    /// NTP server, host:port.
+    pub server: String,
+    #[serde(default = "d5m", with = "humantime_serde")]
+    pub every: Duration,
+}
+
+/// Read numbers from a local JSON endpoint into series (e.g. queue depth and age).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpJsonConfig {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "d30", with = "humantime_serde")]
+    pub every: Duration,
+    #[serde(default = "d10", with = "humantime_serde")]
+    pub timeout: Duration,
+    /// series name -> JSON pointer, e.g. "smtp.queue.oldest_seconds" = "/queue/oldest_age_s"
+    pub fields: BTreeMap<String, String>,
+}
+
+/// Fire on log lines matching a regex.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatternConfig {
+    pub name: String,
+    pub regex: String,
+    /// Only lines from this unit ("kernel" for the kernel log).
+    pub unit: Option<String>,
+    pub severity: sentinel_proto::Severity,
+    pub title: Option<String>,
+    /// Matches are counted over this window; the incident resolves after twice it.
+    #[serde(default = "d10m", with = "humantime_serde")]
+    pub window: Duration,
+    #[serde(default = "one")]
+    pub min_count: u64,
+    #[serde(default)]
+    pub transport_sensitive: bool,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn one() -> u64 {
+    1
 }
 
 fn default_journalctl() -> PathBuf {
@@ -153,7 +381,10 @@ pub struct RuleConfig {
     #[serde(default)]
     pub op: Op,
     pub title: Option<String>,
-    /// Mail-delivery incidents also take the fallback path (M1).
+    /// Compare the change over this window instead of the value (counters rising).
+    #[serde(default, with = "humantime_serde::option")]
+    pub change_over: Option<Duration>,
+    /// Mail-delivery incidents also take the fallback path.
     #[serde(default)]
     pub transport_sensitive: bool,
     /// Set to false to switch off a built-in rule of the same name.
@@ -273,6 +504,10 @@ impl Config {
                 bail!("rule {:?} needs warn, crit or both", r.name);
             }
         }
+        for p in &self.patterns {
+            regex::Regex::new(&p.regex)
+                .with_context(|| format!("pattern {:?} has an invalid regex", p.name))?;
+        }
         if self.limits.emails_per_hour == 0 {
             bail!("limits.emails_per_hour must be at least 1");
         }
@@ -300,11 +535,49 @@ impl Config {
                     for_: r.for_,
                     op: r.op,
                     title: r.title.clone(),
+                    change_over: r.change_over,
                     transport_sensitive: r.transport_sensitive,
                 },
             );
         }
         out.into_values().collect()
+    }
+
+    /// Built-in log patterns merged with the configured ones (config wins by name).
+    pub fn pattern_specs(&self) -> Vec<PatternConfig> {
+        let mut out: BTreeMap<String, PatternConfig> = crate::detect::pattern::builtin_patterns()
+            .into_iter()
+            .map(|p| (p.name.clone(), p))
+            .collect();
+        for p in &self.patterns {
+            if p.enabled {
+                out.insert(p.name.clone(), p.clone());
+            } else {
+                out.remove(&p.name);
+            }
+        }
+        out.into_values().collect()
+    }
+
+    /// Units watched over D-Bus: journald units plus any extra ones.
+    pub fn watched_units(&self) -> Vec<String> {
+        let mut u: Vec<String> = self
+            .sources
+            .journald
+            .iter()
+            .flat_map(|j| j.units.iter().cloned())
+            .chain(self.sources.systemd.units.iter().cloned())
+            .map(|u| {
+                if u.contains('.') {
+                    u
+                } else {
+                    format!("{u}.service")
+                }
+            })
+            .collect();
+        u.sort();
+        u.dedup();
+        u
     }
 }
 

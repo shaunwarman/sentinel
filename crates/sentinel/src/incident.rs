@@ -68,6 +68,10 @@ pub struct Incident {
     pub last_sent_at: Option<i64>,
     pub last_sent_severity: Option<Severity>,
     pub dirty: bool,
+    /// A crit signal joined, or the incident became about mail delivery:
+    /// send the update now instead of waiting for the update spacing.
+    #[serde(default)]
+    pub urgent: bool,
 }
 
 impl Incident {
@@ -179,6 +183,7 @@ impl IncidentBuilder {
                 inc.severity = sev;
                 inc.dirty = true;
             }
+            inc.title = title(inc);
         }
     }
 
@@ -224,6 +229,9 @@ impl IncidentBuilder {
             inc.signals.insert(fp, tracked(now));
             inc.last_signal_at = now;
             inc.window = inc.window.max(window);
+            if s.severity == Severity::Crit || (s.transport_sensitive && !inc.transport_sensitive) {
+                inc.urgent = true;
+            }
             inc.transport_sensitive |= s.transport_sensitive;
             inc.dirty = true;
             return;
@@ -276,6 +284,7 @@ impl IncidentBuilder {
             last_sent_at: None,
             last_sent_severity: None,
             dirty: false,
+            urgent: false,
         });
     }
 
@@ -314,7 +323,7 @@ impl IncidentBuilder {
                     let spaced = inc
                         .last_sent_at
                         .is_none_or(|s| now - s >= secs(t.update_every));
-                    if rose || spaced {
+                    if rose || spaced || inc.urgent {
                         mark_sent(&mut inc, now);
                         out.push(Emit {
                             kind: EmitKind::Updated,
@@ -343,8 +352,24 @@ fn mark_sent(inc: &mut Incident, now: i64) {
     inc.last_sent_at = Some(now);
     inc.last_sent_severity = Some(inc.severity);
     inc.dirty = false;
+    inc.urgent = false;
     if inc.state == State::Open {
         inc.announced_open = true;
+    }
+}
+
+/// Named after the most severe signal (earliest first among equals).
+fn title(inc: &Incident) -> String {
+    let Some(top) = inc.signals.values().max_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then(b.first_seen.cmp(&a.first_seen))
+    }) else {
+        return inc.title.clone();
+    };
+    match inc.signals.len() {
+        1 => top.title.clone(),
+        n => format!("{} (+{} more)", top.title, n - 1),
     }
 }
 
@@ -541,5 +566,29 @@ mod tests {
             fingerprint("mx3", "rule", "k")
         );
         assert!(fingerprint("a", "b", "c").starts_with("b3:"));
+    }
+
+    #[test]
+    fn crit_joining_an_open_crit_incident_is_sent_at_once() {
+        let mut b = IncidentBuilder::new("mx2", timing());
+        // Opens at 30 s as crit.
+        run(&mut b, 0, 40, &[sig("disk", Severity::Crit)]);
+        // A new crit joins at 50 s, within the group window: severity doesn't rise,
+        // but it must not wait 15 minutes.
+        let mut probe = sig("probe", Severity::Crit);
+        probe.transport_sensitive = true;
+        let e = run(&mut b, 40, 20, &[sig("disk", Severity::Crit), probe]);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].1, EmitKind::Updated);
+        assert!(b.active()[0].transport_sensitive);
+        assert_eq!(b.active()[0].title, "t disk (+1 more)");
+        // A warn joining later is still damped.
+        let e = run(
+            &mut b,
+            60,
+            50,
+            &[sig("disk", Severity::Crit), sig("w", Severity::Warn)],
+        );
+        assert!(e.is_empty(), "{e:?}");
     }
 }

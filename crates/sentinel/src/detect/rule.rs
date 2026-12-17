@@ -41,73 +41,196 @@ pub struct RuleSpec {
     pub for_: Duration,
     pub op: Op,
     pub title: Option<String>,
+    /// Compare `latest - value change_over ago` instead of the value itself.
+    pub change_over: Option<Duration>,
     pub transport_sensitive: bool,
 }
 
-fn builtin(
-    name: &str,
-    series: &str,
-    warn: f64,
-    crit: Option<f64>,
-    for_s: u64,
-    title: &str,
-) -> RuleSpec {
-    RuleSpec {
+/// Compact builder for the built-in rule table.
+struct B(RuleSpec);
+
+fn rule(name: &str, series: &str, title: &str) -> B {
+    B(RuleSpec {
         name: name.into(),
         series: series.into(),
-        warn: Some(warn),
-        crit,
-        for_: Duration::from_secs(for_s),
+        warn: None,
+        crit: None,
+        for_: Duration::ZERO,
         op: Op::Above,
         title: Some(title.into()),
+        change_over: None,
         transport_sensitive: false,
+    })
+}
+
+impl B {
+    fn warn(mut self, v: f64) -> Self {
+        self.0.warn = Some(v);
+        self
+    }
+    fn crit(mut self, v: f64) -> Self {
+        self.0.crit = Some(v);
+        self
+    }
+    fn for_s(mut self, s: u64) -> Self {
+        self.0.for_ = Duration::from_secs(s);
+        self
+    }
+    fn below(mut self) -> Self {
+        self.0.op = Op::Below;
+        self
+    }
+    fn change_over_s(mut self, s: u64) -> Self {
+        self.0.change_over = Some(Duration::from_secs(s));
+        self
+    }
+    fn mail(mut self) -> Self {
+        self.0.transport_sensitive = true;
+        self
     }
 }
 
-/// Host rules every agent runs unless the config overrides or disables them by name.
+const H: u64 = 3600;
+
+/// Rules every agent runs unless the config overrides or disables them by name.
+/// Thresholds are starting values, to be tuned during shadow mode.
 pub fn builtin_rules() -> Vec<RuleSpec> {
-    vec![
-        builtin(
-            "disk-usage",
-            "disk.used_ratio",
-            0.85,
-            Some(0.93),
-            60,
-            "Disk usage high",
-        ),
-        builtin(
-            "inode-usage",
-            "disk.inode_used_ratio",
-            0.85,
-            Some(0.93),
-            60,
-            "Inode usage high",
-        ),
-        builtin(
+    [
+        // Host
+        rule("disk-usage", "disk.used_ratio", "Disk usage high")
+            .warn(0.85)
+            .crit(0.93)
+            .for_s(60),
+        rule("inode-usage", "disk.inode_used_ratio", "Inode usage high")
+            .warn(0.85)
+            .crit(0.93)
+            .for_s(60),
+        rule(
             "memory-pressure",
             "psi.memory.some_avg60",
-            20.0,
-            None,
-            300,
             "Memory pressure",
-        ),
-        builtin(
+        )
+        .warn(20.0)
+        .for_s(300),
+        rule(
             "fd-usage",
             "fd.used_ratio",
-            0.80,
-            Some(0.95),
-            60,
             "File descriptors nearly exhausted",
-        ),
-        builtin(
+        )
+        .warn(0.80)
+        .crit(0.95)
+        .for_s(60),
+        rule("clock-offset", "clock.offset_ms_abs", "Clock offset")
+            .warn(500.0)
+            .for_s(60),
+        // Network
+        rule(
             "net-errors",
             "net.errors_per_s",
-            0.1,
-            None,
-            300,
             "Network interface errors rising",
-        ),
+        )
+        .warn(0.1)
+        .for_s(300),
+        rule("link-down", "net.link_down", "Network link down")
+            .crit(0.5)
+            .for_s(30),
+        // Hardware
+        rule("raid-degraded", "raid.degraded", "RAID array degraded").crit(0.5),
+        rule(
+            "edac-corrected",
+            "edac.ce_count",
+            "Corrected memory errors rising",
+        )
+        .warn(0.0)
+        .change_over_s(H),
+        rule(
+            "edac-uncorrected",
+            "edac.ue_count",
+            "Uncorrected memory error",
+        )
+        .crit(0.0)
+        .change_over_s(24 * H),
+        rule(
+            "hw-temperature",
+            "hwmon.temp_over_high",
+            "Temperature above sensor high mark",
+        )
+        .warn(0.0)
+        .for_s(120),
+        rule(
+            "smart-failed",
+            "smart.health_failed",
+            "Disk health check failed",
+        )
+        .crit(0.5),
+        rule(
+            "smart-reallocated",
+            "smart.reallocated",
+            "Disk reallocated sectors rising",
+        )
+        .warn(0.0)
+        .change_over_s(24 * H),
+        rule(
+            "smart-pending",
+            "smart.pending",
+            "Disk pending sectors rising",
+        )
+        .warn(0.0)
+        .change_over_s(24 * H),
+        rule(
+            "smart-media-errors",
+            "smart.media_errors",
+            "NVMe media errors rising",
+        )
+        .warn(0.0)
+        .change_over_s(24 * H),
+        rule("smart-wear", "smart.wear_pct", "SSD nearly worn out").warn(90.0),
+        rule(
+            "root-facts-stale",
+            "root_facts.age_s",
+            "Root facts timer not running",
+        )
+        .warn(2.0 * 86400.0),
+        // systemd
+        rule("unit-failed", "systemd.unit_failed", "Unit failed").crit(0.5),
+        rule("restart-loop", "systemd.restarts", "Restart loop")
+            .warn(3.0)
+            .change_over_s(900),
+        // Protocols and reputation (about mail itself: also take the fallback path)
+        rule("probe-failed", "probe.ok", "Protocol probe failing")
+            .below()
+            .crit(0.5)
+            .for_s(60)
+            .mail(),
+        rule(
+            "tls-expiry",
+            "tls.expires_in_days",
+            "TLS certificate expiring",
+        )
+        .below()
+        .warn(14.0)
+        .crit(3.0),
+        rule(
+            "tls-invalid",
+            "tls.verify_ok",
+            "TLS certificate does not verify",
+        )
+        .below()
+        .warn(0.5),
+        rule("dnsbl-listed", "dnsbl.listed", "Sending IP on a blocklist")
+            .crit(0.5)
+            .mail(),
+        rule(
+            "check-broken",
+            "check.error",
+            "A check keeps failing to run",
+        )
+        .warn(0.5)
+        .for_s(H),
     ]
+    .into_iter()
+    .map(|b| b.0)
+    .collect()
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -146,9 +269,15 @@ impl RuleDetector {
                 let id = (rule.name.clone(), key.to_string());
                 seen.insert(id.clone());
                 let st = self.state.entry(id).or_default();
-                let Some((ts, v)) = store.latest(key) else {
+                let Some((ts, mut v)) = store.latest(key) else {
                     continue;
                 };
+                if let Some(d) = rule.change_over {
+                    let Some(past) = store.value_at(key, now - d.as_secs() as i64) else {
+                        continue;
+                    };
+                    v -= past;
+                }
                 let fresh = now - ts <= STALE_AFTER;
                 let track = |since: &mut Option<i64>, thr: Option<f64>| match thr {
                     Some(t) if fresh && rule.op.breach(v, t) => {
@@ -207,7 +336,7 @@ fn title(rule: &RuleSpec, key: &str) -> String {
 mod tests {
     use super::*;
 
-    fn rule(for_s: u64) -> RuleSpec {
+    fn disk(for_s: u64) -> RuleSpec {
         RuleSpec {
             name: "disk".into(),
             series: "disk.used_ratio".into(),
@@ -216,13 +345,14 @@ mod tests {
             for_: Duration::from_secs(for_s),
             op: Op::Above,
             title: Some("Disk usage high".into()),
+            change_over: None,
             transport_sensitive: false,
         }
     }
 
     #[test]
     fn fires_after_for_and_escalates() {
-        let mut d = RuleDetector::new(vec![rule(60)]);
+        let mut d = RuleDetector::new(vec![disk(60)]);
         let mut m = MetricStore::default();
         let k = "disk.used_ratio{mount=/}";
         m.record(k, 0, 0.90);
@@ -245,7 +375,7 @@ mod tests {
 
     #[test]
     fn stale_points_do_not_fire() {
-        let mut d = RuleDetector::new(vec![rule(0)]);
+        let mut d = RuleDetector::new(vec![disk(0)]);
         let mut m = MetricStore::default();
         m.record("disk.used_ratio{mount=/}", 0, 0.99);
         assert_eq!(d.evaluate(&m, 0).len(), 1);
@@ -254,7 +384,7 @@ mod tests {
 
     #[test]
     fn below_operator() {
-        let mut r = rule(0);
+        let mut r = disk(0);
         r.op = Op::Below;
         r.warn = Some(0.2);
         r.crit = None;
@@ -262,5 +392,31 @@ mod tests {
         let mut m = MetricStore::default();
         m.record("disk.used_ratio", 0, 0.1);
         assert_eq!(d.evaluate(&m, 0)[0].severity, Severity::Warn);
+    }
+
+    #[test]
+    fn change_over_fires_on_rising_counter() {
+        let mut r = disk(0);
+        r.series = "edac.ce_count".into();
+        r.warn = Some(0.0);
+        r.crit = None;
+        r.change_over = Some(Duration::from_secs(3600));
+        let mut d = RuleDetector::new(vec![r]);
+        let mut m = MetricStore::default();
+        for t in (0..600).step_by(10) {
+            m.record("edac.ce_count{mc=mc0}", t, 7.0);
+        }
+        assert!(d.evaluate(&m, 590).is_empty(), "flat counter is fine");
+        m.record("edac.ce_count{mc=mc0}", 600, 9.0);
+        let s = d.evaluate(&m, 600);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].value, 2.0);
+    }
+
+    #[test]
+    fn builtins_are_valid() {
+        for r in builtin_rules() {
+            assert!(r.warn.is_some() || r.crit.is_some(), "{}", r.name);
+        }
     }
 }

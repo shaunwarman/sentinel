@@ -1,0 +1,23 @@
+#!/bin/sh
+# Sentinel root facts: the only part of Sentinel that runs as root.
+# Writes `smartctl --json` for every disk to /var/lib/sentinel/root-facts/<dev>.json,
+# which the unprivileged agent reads. It runs nothing else and reads nothing back.
+set -eu
+umask 022
+out=/var/lib/sentinel/root-facts
+mkdir -p "$out"
+if ! command -v smartctl >/dev/null 2>&1; then
+    echo "smartctl not installed (apt install smartmontools)" >&2
+    exit 1
+fi
+# Lines look like: /dev/sda -d sat # /dev/sda [SAT], ATA device
+smartctl --scan-open | while read -r dev rest; do
+    case "$dev" in /dev/*) ;; *) continue ;; esac
+    type=$(printf '%s\n' "$rest" | sed -n 's/^-d \([^ ]*\).*/\1/p')
+    name=$(basename "$dev")
+    case "$type" in *,*) name="$name-$(printf '%s' "$type" | tr ',' '-')" ;; esac
+    tmp="$out/.$name.json.tmp"
+    # The exit status is a bitmask of disk problems; the JSON is valid either way.
+    smartctl --json=c -a ${type:+-d "$type"} "$dev" >"$tmp" 2>/dev/null || true
+    if [ -s "$tmp" ]; then mv "$tmp" "$out/$name.json"; else rm -f "$tmp"; fi
+done

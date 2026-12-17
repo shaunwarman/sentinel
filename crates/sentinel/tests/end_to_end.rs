@@ -96,7 +96,10 @@ fn agent_mail_verifies_in_brain() {
 
     // Replay of the same message.
     let err = v.verify_mail(&raw, &mut seqs, now()).unwrap_err();
-    assert!(err.contains("already seen"), "{err}");
+    assert!(
+        matches!(err, sentinel_brain_stub::Rejection::Duplicate(_)),
+        "{err}"
+    );
 }
 
 #[test]
@@ -113,7 +116,8 @@ fn tampered_wrong_key_and_stale_are_rejected() {
     let evil = SigningKey::from_bytes(&[1u8; 32]);
     let err = v
         .verify_mail(&render(&evil, 1, now()), &mut seqs, now())
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("signature made by key"), "{err}");
 
     // Payload altered after signing: re-encode the JSON part with a changed title.
@@ -134,7 +138,9 @@ fn tampered_wrong_key_and_stale_are_rejected() {
     let addrs = Addresses::parse("a@ops.example", "b@ops.example").unwrap();
     let raw = mime::render(&out, &signed, &addrs).unwrap().formatted();
     assert_eq!(
-        v.verify_mail(&raw, &mut seqs, now()).unwrap_err(),
+        v.verify_mail(&raw, &mut seqs, now())
+            .unwrap_err()
+            .to_string(),
         "bad signature"
     );
 
@@ -142,16 +148,53 @@ fn tampered_wrong_key_and_stale_are_rejected() {
     let old = now() - Duration::from_secs(7200);
     let err = v
         .verify_mail(&render(&key, 3, old), &mut seqs, now())
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("from our clock"), "{err}");
 
     // Envelope header disagreeing with the signed host.
     let raw = String::from_utf8(render(&key, 4, now()))
         .unwrap()
         .replace("X-Sentinel-Host: mx2", "X-Sentinel-Host: mx9");
-    let err = v.verify_mail(raw.as_bytes(), &mut seqs, now()).unwrap_err();
+    let err = v
+        .verify_mail(raw.as_bytes(), &mut seqs, now())
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("does not match signed host"), "{err}");
 
     // None of the rejected messages advanced the sequence state.
     assert!(seqs.hosts.is_empty());
+}
+
+#[test]
+fn fallback_and_mail_copies_are_accepted_once() {
+    let key = SigningKey::from_bytes(&[42u8; 32]);
+    let keys = KeyStore::from_pairs([("mx2".to_string(), key.verifying_key())]);
+    let v = Verifier {
+        keys: &keys,
+        max_skew: Duration::from_secs(3600),
+    };
+    let mut seqs = SeqState::default();
+    let out = messages::incident(
+        &agent(),
+        false,
+        9,
+        MessageType::IncidentOpened,
+        incident(),
+        None,
+        true,
+    );
+    let signed = mime::sign(&out, &sentinel::rfc3339(sentinel::now_unix()), &key);
+    // The HTTPS copy arrives first...
+    let env = v
+        .verify_parts(&signed.payload, &signed.sig, &mut seqs, now())
+        .unwrap();
+    assert_eq!(env.seq, 9);
+    // ...then the same bytes by mail are a duplicate, not a forgery.
+    let addrs = Addresses::parse("a@ops.example", "b@ops.example").unwrap();
+    let raw = mime::render(&out, &signed, &addrs).unwrap().formatted();
+    assert!(matches!(
+        v.verify_mail(&raw, &mut seqs, now()),
+        Err(sentinel_brain_stub::Rejection::Duplicate(_))
+    ));
 }

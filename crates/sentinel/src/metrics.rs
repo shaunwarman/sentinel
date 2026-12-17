@@ -109,6 +109,23 @@ impl MetricStore {
         self.series.get(key).and_then(|s| s.fine.back().copied())
     }
 
+    /// The value at `ts`: the newest point at or before it, from the fine ring,
+    /// else the 5-minute ring. If history doesn't reach back that far, the
+    /// oldest point there is (so counters compare against agent start).
+    pub fn value_at(&self, key: &str, ts: i64) -> Option<f64> {
+        let s = self.series.get(key)?;
+        let at =
+            |ring: &VecDeque<(i64, f64)>| ring.iter().rev().find(|(t, _)| *t <= ts).map(|p| p.1);
+        if let Some(&(oldest, _)) = s.fine.front() {
+            if oldest <= ts {
+                return at(&s.fine);
+            }
+        }
+        at(&s.coarse)
+            .or_else(|| s.coarse.front().map(|p| p.1))
+            .or_else(|| s.fine.front().map(|p| p.1))
+    }
+
     pub fn range(&self, key: &str, since: i64) -> Vec<(i64, f64)> {
         self.series
             .get(key)

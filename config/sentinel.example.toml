@@ -1,31 +1,96 @@
-# /etc/sentinel/sentinel.toml (signed: sentinel.toml.minisig)
+# /etc/sentinel/sentinel.toml, signed with minisign: sentinel.toml.minisig
+# Every threshold here is a starting value, to be tuned during shadow mode.
+
 host = "mx2"
 role = ["mx", "smtp-out"]
 # shadow: every message carries X-Sentinel-Mode: shadow and a [SHADOW] subject
 # prefix so the ops mailbox files it in Shadow. Switch to "live" after review.
 mode = "shadow"
 
+# ------------------------------------------------------------------ transport
+
 [transport.smtp]
-server = "smtp.forwardemail.net:465"
+server = "smtp.forwardemail.net:465"   # 465: implicit TLS; 587: STARTTLS
 from = "sentinel+mx2@ops.example"
 to = "alerts@ops.example"
 
 [transport.fallback]
+# Crit about mail itself, or any crit once submission has failed for 2 minutes,
+# also goes here: the signed payload to the brain, a text push to ntfy.
 https = "https://brain.tailnet.ts.net/ingest"
 ntfy = "https://ntfy.ops.example/sentinel-crit"
+# Pinged every 5 minutes while the agent's main loop is alive.
 heartbeat_url = "https://hc.example/ping/<uuid>"
+
+# ------------------------------------------------------------------- sources
 
 [sources.journald]
 units = ["forward-email-smtp", "forward-email-mx", "forward-email-imap"]
+kernel = true          # OOM kills, I/O and hardware errors
+
+# Apps that don't log to journald.
+[[sources.files]]
+path = "/var/log/forward-email/bree.log"
+unit = "forward-email-bree"
+format = "json"        # or "plain"
+
+[sources.systemd]
+# Watched over D-Bus in addition to the journald units.
+units = ["mongod", "redis-server", "spamassassin"]
+every = "30s"
+
+[sources.hardware]
+# Written by the sentinel-root-facts timer (smartctl --json).
+root_facts_dir = "/var/lib/sentinel/root-facts"
+
+[sources.proc]
+mounts = []            # empty: every local block-device filesystem
+
+# -------------------------------------------------------------------- checks
 
 [checks.smtp]
 targets = ["127.0.0.1:25", "127.0.0.1:465", "127.0.0.1:587"]
 every = "60s"
+server_name = "mx2.forwardemail.net"   # verify the chain against this name
+require_starttls = true
+
+[checks.imap]
+targets = ["127.0.0.1:993"]
+server_name = "imap.forwardemail.net"
+
+[checks.pop3]
+targets = ["127.0.0.1:995"]
+server_name = "pop3.forwardemail.net"
+
+[checks.tls]
+files = ["/etc/letsencrypt/live/forwardemail.net/fullchain.pem"]
+endpoints = ["127.0.0.1:443"]
+server_name = "forwardemail.net"
+every = "1h"
 
 [checks.dnsbl]
 ips = ["203.0.113.10", "2001:db8::10"]
+# Spamhaus blocks large public resolvers: use a local resolver or a DQS key
+# (<key>.zen.dq.spamhaus.net).
 lists = ["zen.dq.spamhaus.net", "b.barracudacentral.org"]
+nameservers = ["127.0.0.1"]
 every = "30m"
+
+[checks.clock]
+server = "time.cloudflare.com:123"
+every = "5m"
+
+# Queue depth and age from the app's local health endpoint.
+[[checks.http_json]]
+name = "smtp-queue"
+url = "http://127.0.0.1:3000/health/queue"
+every = "30s"
+fields = { "smtp.queue.oldest_seconds" = "/queue/oldest_age_s", "smtp.queue.depth" = "/queue/depth" }
+
+# --------------------------------------------------------------------- rules
+# Built-in rules cover host, hardware, systemd, probes, TLS and blocklists;
+# `sentinel check-config` lists them. Override one by name, or switch it off
+# with `enabled = false`.
 
 [[rules]]
 name = "queue-age"
@@ -36,8 +101,32 @@ for = "2m"
 title = "Outbound queue is old"
 transport_sensitive = true
 
+[[rules]]
+name = "disk-usage"      # overrides the built-in
+series = "disk.used_ratio"
+warn = 0.80
+crit = 0.90
+for = "1m"
+title = "Disk usage high"
+
+# ------------------------------------------------------------------ patterns
+# Built-in: kernel-oom, kernel-io-error, app-crash. Matched after redaction.
+
+[[patterns]]
+name = "dkim-signing-failure"
+unit = "forward-email-smtp"
+regex = '(?i)dkim.*sign.*(fail|error)'
+severity = "crit"
+title = "DKIM signing failures"
+window = "5m"
+transport_sensitive = true
+
+# -------------------------------------------------------------------- privacy
+
 [redact]
-keep_ips = ["203.0.113.10", "2001:db8::10"]
+keep_ips = ["203.0.113.10", "2001:db8::10"]   # the fleet's own IPs stay readable
+
+# --------------------------------------------------------------------- limits
 
 [limits]
 emails_per_hour = 30

@@ -1,0 +1,22 @@
+[Unit]
+Description=Sentinel root facts (SMART/NVMe health for the unprivileged agent)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/sentinel-root-facts
+# Needs raw disk access, so no PrivateDevices; nothing else.
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/sentinel
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+Nice=19
+IOSchedulingClass=idle

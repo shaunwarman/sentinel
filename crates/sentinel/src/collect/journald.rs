@@ -7,27 +7,23 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
-use crate::event::{parse_journal_record, truncate, Event};
+use super::Intake;
+use crate::event::parse_journal_record;
 use crate::now_unix;
-use crate::redact::Redactor;
 use crate::stats::Stats;
 
 pub struct Journald {
     pub journalctl: PathBuf,
-    pub units: Vec<String>,
+    /// Extra journalctl arguments selecting what to follow (`--unit=x`, `--dmesg`).
+    pub selectors: Vec<String>,
     pub cursor_file: PathBuf,
-    pub line_max: usize,
-    pub lines_per_sec: u32,
-    pub redactor: Arc<Redactor>,
-    pub stats: Arc<Stats>,
-    pub tx: mpsc::Sender<Event>,
+    pub intake: Intake,
 }
 
 /// Read one line of at most `max` bytes; the rest of a longer line is skipped.
@@ -64,7 +60,7 @@ pub async fn read_bounded<R: AsyncBufRead + Unpin>(
 }
 
 impl Journald {
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
         let mut delay = Duration::from_secs(1);
         loop {
             match self.spawn() {
@@ -88,7 +84,7 @@ impl Journald {
                     tracing::error!(error = %e, "cannot start journalctl; retrying in {delay:?}")
                 }
             }
-            Stats::inc(&self.stats.collector_restarts);
+            Stats::inc(&self.intake.stats.collector_restarts);
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = shutdown.changed() => return,
@@ -103,9 +99,7 @@ impl Journald {
             .arg("--output=json")
             .arg("--no-pager")
             .arg(format!("--cursor-file={}", self.cursor_file.display()));
-        for u in &self.units {
-            cmd.arg(format!("--unit={u}"));
-        }
+        cmd.args(&self.selectors);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -113,12 +107,10 @@ impl Journald {
         cmd.spawn()
     }
 
-    async fn pump<R: AsyncBufRead + Unpin>(&self, mut r: R) {
-        let mut buf = Vec::with_capacity(self.line_max);
-        let mut second = 0i64;
-        let mut in_second = 0u32;
+    async fn pump<R: AsyncBufRead + Unpin>(&mut self, mut r: R) {
+        let mut buf = Vec::with_capacity(self.intake.line_max);
         // journald JSON wraps the message, so allow room for the envelope.
-        let record_max = self.line_max + 4096;
+        let record_max = self.intake.line_max + 4096;
         loop {
             let truncated = match read_bounded(&mut r, &mut buf, record_max).await {
                 Ok(Some(t)) => t,
@@ -128,39 +120,20 @@ impl Journald {
                     return;
                 }
             };
-            Stats::inc(&self.stats.lines_read);
-            let now = now_unix();
-            if now != second {
-                second = now;
-                in_second = 0;
-            }
-            in_second += 1;
-            if in_second > self.lines_per_sec {
-                Stats::inc(&self.stats.lines_dropped);
+            if !self.intake.admit() {
                 continue;
             }
             if truncated {
                 // A truncated JSON record no longer parses; count it and move on.
-                Stats::inc(&self.stats.lines_truncated);
+                Stats::inc(&self.intake.stats.lines_truncated);
                 continue;
             }
-            let Some(mut ev) = std::str::from_utf8(&buf)
+            match std::str::from_utf8(&buf)
                 .ok()
                 .and_then(parse_journal_record)
-            else {
-                Stats::inc(&self.stats.lines_unparsed);
-                continue;
-            };
-            if ev.msg.len() > self.line_max {
-                Stats::inc(&self.stats.lines_truncated);
-                ev.msg = truncate(ev.msg, self.line_max);
-            }
-            ev.msg = self.redactor.redact(&ev.msg);
-            for v in ev.fields.values_mut() {
-                *v = self.redactor.redact(v);
-            }
-            if self.tx.try_send(ev).is_err() {
-                Stats::inc(&self.stats.lines_dropped);
+            {
+                Some(ev) => self.intake.push(ev),
+                None => Stats::inc(&self.intake.stats.lines_unparsed),
             }
         }
     }

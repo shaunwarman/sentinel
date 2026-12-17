@@ -1,0 +1,39 @@
+#!/usr/sbin/nft -f
+# Outbound allowlist for the sentinel user: SMTP submission, the brain's fallback
+# endpoint on the tailnet, ntfy, the external heartbeat service, DNS and NTP.
+# Everything else from uid "sentinel" is dropped and logged (rate-limited).
+#
+# Fill in the sets with addresses for your fleet. Hostnames behind CDNs change
+# address; regenerate this file from your config management when they do.
+# Other users' traffic is untouched.
+
+table inet sentinel_egress {
+    set allow_v4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+            127.0.0.0/8,        # local probes, local resolver
+            # 192.0.2.25,       # SMTP submission host
+            # 100.64.0.10,      # brain (Tailscale)
+            # 192.0.2.80,       # ntfy
+            # 192.0.2.81,       # heartbeat service
+            # 192.0.2.53,       # DNS resolver, if not local
+            # 192.0.2.123,      # NTP server
+        }
+    }
+    set allow_v6 {
+        type ipv6_addr
+        flags interval
+        elements = { ::1/128 }
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid != "sentinel" accept
+        oifname "lo" accept
+        ip daddr @allow_v4 accept
+        ip6 daddr @allow_v6 accept
+        limit rate 6/minute log prefix "sentinel-egress-drop " level warn
+        counter drop
+    }
+}
