@@ -1,3 +1,7 @@
 /target
 /dev
 *.minisig.tmp
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/Cargo.lock

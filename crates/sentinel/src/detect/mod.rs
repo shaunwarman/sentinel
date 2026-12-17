@@ -1,9 +1,12 @@
-//! Detectors turn the metric store (and later, templates) into [`Signal`]s.
-//! M0 ships the rule detector; baseline, template, absence and change
-//! detectors arrive in M1/M2 and emit the same type.
+//! Detectors turn the metric store and mined templates into [`Signal`]s:
+//! rules (thresholds), log patterns, new and spiking templates, seasonal
+//! baselines, absence, and integrity changes (in the pipeline).
 
+pub mod absence;
+pub mod baseline;
 pub mod pattern;
 pub mod rule;
+pub mod template;
 
 use std::time::Duration;
 

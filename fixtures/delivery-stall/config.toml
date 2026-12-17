@@ -1,0 +1,25 @@
+host = "mx-replay"
+
+[transport.maildir]
+path = "/nonexistent"
+from = "sentinel@replay.invalid"
+to = "alerts@replay.invalid"
+
+[[patterns]]
+name = "delivered"
+regex = 'status=sent'
+unit = "postfix/smtp"
+
+[[patterns]]
+name = "inbound"
+regex = '^connect from '
+unit = "postfix/smtpd"
+
+[[absence]]
+name = "delivery-absence"
+series = "log.pattern_count{pattern=delivered}"
+window = "10m"
+while_series = "log.pattern_count{pattern=inbound}"
+severity = "crit"
+title = "No deliveries while mail keeps arriving"
+transport_sensitive = true

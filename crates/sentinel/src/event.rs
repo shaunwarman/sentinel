@@ -18,7 +18,10 @@ const KEPT_FIELDS: &[&str] = &[
 ];
 const MAX_FIELD_LEN: usize = 256;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
     Debug,
     Info,
@@ -79,6 +82,8 @@ pub struct Event {
     pub level: Level,
     pub msg: String,
     pub fields: BTreeMap<String, String>,
+    /// How many real lines this event stands for (> 1 when a log storm is sampled).
+    pub weight: u32,
 }
 
 /// One journald record from `journalctl --output=json`.
@@ -132,6 +137,7 @@ pub fn parse_journal_record(line: &str) -> Option<Event> {
         level: Level::from_priority(priority),
         msg,
         fields: BTreeMap::new(),
+        weight: 1,
     })
 }
 
@@ -178,6 +184,7 @@ pub fn parse_app_json(line: &str, unit: &str, ts: SystemTime) -> Option<Event> {
         level,
         msg,
         fields,
+        weight: 1,
     })
 }
 
@@ -196,6 +203,7 @@ pub fn parse_plain(line: &str, unit: &str, ts: SystemTime) -> Event {
         level,
         msg: rest.to_string(),
         fields: BTreeMap::new(),
+        weight: 1,
     }
 }
 

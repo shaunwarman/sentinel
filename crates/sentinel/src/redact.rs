@@ -62,7 +62,10 @@ impl Redactor {
             keep,
             secrets,
             email: Regex::new(
-                r"(?i)[a-z0-9.!#$%&'*+/=?^_`{|}~\-]{1,64}@[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}",
+                // Unicode letters and digits too: internationalized addresses
+                // (RFC 6531) such as josé@bücher.de must not slip through.
+                // Unbounded repeats keep the compiled Unicode classes small.
+                r"[\p{L}\p{N}.!#$%&'*+/=?^_`{|}~\-]+@[\p{L}\p{N}][\p{L}\p{N}\-]*(?:\.[\p{L}\p{N}][\p{L}\p{N}\-]*)*\.\p{L}{2,}",
             )?,
             ipv6: Regex::new(r"(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}")?,
             ipv4: Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")?,
@@ -176,6 +179,24 @@ mod tests {
         let v6 = r.redact("client 2001:db8:abcd:12::1 mac aa:bb:cc:dd:ee:ff");
         assert!(v6.contains("2001:db8:abcd::/48#"), "{v6}");
         assert!(v6.contains("aa:bb:cc:dd:ee:ff"));
+    }
+
+    #[test]
+    fn internationalized_emails_are_hashed() {
+        let r = Redactor::new(vec![9; 32], &[]).unwrap();
+        for addr in [
+            "josé@example.com",
+            "user@bücher.de",
+            "用户@例子.广告",
+            "ÄNDERS@Example.COM",
+        ] {
+            let out = r.redact(&format!("to=<{addr}> status=sent"));
+            assert!(!out.contains(addr), "{addr} leaked: {out}");
+            assert!(
+                out.starts_with("to=<e:") && out.ends_with("> status=sent"),
+                "{out}"
+            );
+        }
     }
 
     #[test]

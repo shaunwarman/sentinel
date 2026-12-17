@@ -62,6 +62,20 @@ pub fn series_name(key: &str) -> &str {
     key.split_once('{').map_or(key, |(n, _)| n)
 }
 
+/// `name{a=b,c=d}` -> (`name`, [`a=b`, `c=d`]).
+pub fn split_key(key: &str) -> (&str, Vec<&str>) {
+    match key.split_once('{') {
+        Some((n, rest)) => (
+            n,
+            rest.trim_end_matches('}')
+                .split(',')
+                .filter(|l| !l.is_empty())
+                .collect(),
+        ),
+        None => (key, Vec::new()),
+    }
+}
+
 /// Build a series key with labels sorted, so one series always has one key.
 pub fn key(name: &str, labels: &[(&str, &str)]) -> String {
     if labels.is_empty() {
@@ -165,14 +179,13 @@ impl MetricStore {
     }
 
     /// Keys matching a rule pattern: an exact key, or a bare name matching every label set.
+    /// Keys matching a pattern: a bare name matches every label set;
+    /// `name{a=b}` matches keys of that name carrying at least those labels.
     pub fn matching<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        let exact = pattern.contains('{');
+        let (name, want) = split_key(pattern);
         self.series.keys().map(String::as_str).filter(move |k| {
-            if exact {
-                *k == pattern
-            } else {
-                series_name(k) == pattern
-            }
+            let (n, have) = split_key(k);
+            n == name && want.iter().all(|w| have.contains(w))
         })
     }
 
@@ -224,5 +237,11 @@ mod tests {
         m.record("disk.inode_used_ratio{mount=/}", 0, 0.5);
         assert_eq!(m.matching("disk.used_ratio").count(), 2);
         assert_eq!(m.matching("disk.used_ratio{mount=/}").count(), 1);
+        assert_eq!(
+            m.matching("disk.used_ratio{dev=sda1}").count(),
+            1,
+            "label subset"
+        );
+        assert_eq!(m.matching("disk.used_ratio{dev=sdb1}").count(), 0);
     }
 }

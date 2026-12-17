@@ -49,6 +49,14 @@ pub struct Config {
     #[serde(default)]
     pub patterns: Vec<PatternConfig>,
     #[serde(default)]
+    pub templates: TemplatesConfig,
+    #[serde(default)]
+    pub baselines: Vec<BaselineConfig>,
+    #[serde(default)]
+    pub absence: Vec<AbsenceConfig>,
+    #[serde(default)]
+    pub changes: ChangesConfig,
+    #[serde(default)]
     pub redact: RedactConfig,
     #[serde(default)]
     pub limits: Limits,
@@ -325,7 +333,9 @@ pub struct PatternConfig {
     pub regex: String,
     /// Only lines from this unit ("kernel" for the kernel log).
     pub unit: Option<String>,
-    pub severity: sentinel_proto::Severity,
+    /// Omit to only count matches (series `log.pattern_count{pattern}`), e.g.
+    /// for an absence rule.
+    pub severity: Option<sentinel_proto::Severity>,
     pub title: Option<String>,
     /// Matches are counted over this window; the incident resolves after twice it.
     #[serde(default = "d10m", with = "humantime_serde")]
@@ -340,6 +350,167 @@ pub struct PatternConfig {
 
 fn one() -> u64 {
     1
+}
+
+// ------------------------------------------------------- learning detectors
+
+fn d7d() -> Duration {
+    secs(7 * 86400)
+}
+fn d24h() -> Duration {
+    secs(86400)
+}
+
+/// Log template mining (Drain) and the detectors built on it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TemplatesConfig {
+    pub enabled: bool,
+    pub max_templates: usize,
+    /// Drain parse-tree depth (prefix tokens = depth - 2).
+    pub depth: usize,
+    pub similarity: f64,
+    /// New templates at or above this level can raise "new pattern" signals.
+    pub min_level: crate::event::Level,
+    /// No "new pattern" signals until the miner has run this long.
+    #[serde(with = "humantime_serde")]
+    pub warmup: Duration,
+    /// A template must be this old before it can spike.
+    #[serde(with = "humantime_serde")]
+    pub spike_warmup: Duration,
+    /// Spike when the 5-minute rate exceeds max(factor × baseline, floor).
+    pub spike_factor: f64,
+    pub spike_floor_per_min: f64,
+    /// Templates matching any of these are crit instead of warn (e.g. policy rejections).
+    pub crit_regex: Vec<String>,
+    /// Most "new pattern" signals per hour; the rest are counted, not sent.
+    pub new_per_hour: u32,
+}
+
+impl Default for TemplatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_templates: 5000,
+            depth: 4,
+            similarity: 0.5,
+            min_level: crate::event::Level::Warn,
+            warmup: d7d(),
+            spike_warmup: d24h(),
+            spike_factor: 10.0,
+            spike_floor_per_min: 10.0,
+            crit_regex: vec![
+                r"(?i)\b5\d\d\b.*\b(reputation|policy|blocked|blocklist|spamhaus)\b".into(),
+            ],
+            new_per_hour: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    #[default]
+    Above,
+    Below,
+    Both,
+}
+
+/// Seasonal baseline: hour-of-week median and MAD over the last 4 weeks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineConfig {
+    pub name: String,
+    /// Bare name, or name{labels} matching keys that carry those labels.
+    pub series: String,
+    #[serde(default = "default_z")]
+    pub z: f64,
+    #[serde(default)]
+    pub direction: Direction,
+    /// Also require |value - median| to be at least this (quiet series).
+    #[serde(default)]
+    pub min_delta: f64,
+    /// Consecutive one-minute checks over the threshold before firing.
+    #[serde(default = "three")]
+    pub checks: u32,
+    #[serde(default = "d7d", with = "humantime_serde")]
+    pub warmup: Duration,
+    #[serde(default = "warn_sev")]
+    pub severity: sentinel_proto::Severity,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub transport_sensitive: bool,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn default_z() -> f64 {
+    4.0
+}
+fn three() -> u32 {
+    3
+}
+fn warn_sev() -> sentinel_proto::Severity {
+    sentinel_proto::Severity::Warn
+}
+fn crit_sev() -> sentinel_proto::Severity {
+    sentinel_proto::Severity::Crit
+}
+
+/// Something that should keep happening stops: `series` sums to zero over
+/// `window` while `while_series` (if set) still shows activity.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbsenceConfig {
+    pub name: String,
+    pub series: String,
+    #[serde(default = "d10m", with = "humantime_serde")]
+    pub window: Duration,
+    pub while_series: Option<String>,
+    /// `while_series` must sum to more than this over the window.
+    #[serde(default)]
+    pub while_min: f64,
+    #[serde(default = "crit_sev")]
+    pub severity: sentinel_proto::Severity,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub transport_sensitive: bool,
+}
+
+/// Integrity: watched files, app directories and packages changing outside a
+/// deploy window (`limits.deploy_window_file`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ChangesConfig {
+    pub files: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
+    /// Watch the dpkg package database.
+    pub packages: bool,
+    pub dpkg_status: PathBuf,
+    #[serde(with = "humantime_serde")]
+    pub every: Duration,
+    /// How long an out-of-window change keeps its incident open.
+    #[serde(with = "humantime_serde")]
+    pub window: Duration,
+}
+
+impl Default for ChangesConfig {
+    fn default() -> Self {
+        Self {
+            files: Vec::new(),
+            dirs: Vec::new(),
+            packages: false,
+            dpkg_status: PathBuf::from("/var/lib/dpkg/status"),
+            every: d5m(),
+            window: d30m(),
+        }
+    }
+}
+
+impl ChangesConfig {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dirs.is_empty() && !self.packages
+    }
 }
 
 fn default_journalctl() -> PathBuf {
@@ -508,6 +679,13 @@ impl Config {
             regex::Regex::new(&p.regex)
                 .with_context(|| format!("pattern {:?} has an invalid regex", p.name))?;
         }
+        for r in &self.templates.crit_regex {
+            regex::Regex::new(r)
+                .with_context(|| format!("templates.crit_regex {r:?} is invalid"))?;
+        }
+        if !(0.0..=1.0).contains(&self.templates.similarity) || self.templates.depth < 3 {
+            bail!("templates.similarity must be in 0..1 and templates.depth at least 3");
+        }
         if self.limits.emails_per_hour == 0 {
             bail!("limits.emails_per_hour must be at least 1");
         }
@@ -554,6 +732,23 @@ impl Config {
                 out.insert(p.name.clone(), p.clone());
             } else {
                 out.remove(&p.name);
+            }
+        }
+        out.into_values().collect()
+    }
+
+    /// Built-in baselines merged with the configured ones (config wins by name).
+    pub fn baseline_specs(&self) -> Vec<BaselineConfig> {
+        let mut out: BTreeMap<String, BaselineConfig> =
+            crate::detect::baseline::builtin_baselines()
+                .into_iter()
+                .map(|b| (b.name.clone(), b))
+                .collect();
+        for b in &self.baselines {
+            if b.enabled {
+                out.insert(b.name.clone(), b.clone());
+            } else {
+                out.remove(&b.name);
             }
         }
         out.into_values().collect()

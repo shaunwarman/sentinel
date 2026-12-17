@@ -22,6 +22,22 @@ root_facts_dir = "dev/root-facts"
 
 # Nothing listens on 127.0.0.1:2525, so this probe fails: a crit about mail
 # delivery that also takes the fallback path.
+# Tail a local JSON log: append lines to dev/app.log to exercise the template
+# detectors (warm-up shortened to one minute for development).
+[[sources.files]]
+path = "dev/app.log"
+unit = "app"
+format = "json"
+
+[templates]
+warmup = "1m"
+
+# Edit dev/watched.conf to see an integrity incident; touch dev/deploy-window
+# first to make the change expected instead.
+[changes]
+files = ["dev/watched.conf"]
+every = "20s"
+
 [checks.smtp]
 targets = ["127.0.0.1:2525"]
 every = "15s"
@@ -37,5 +53,6 @@ server = "time.cloudflare.com:123"
 every = "1m"
 
 [limits]
+deploy_window_file = "dev/deploy-window"
 group_wait = "10s"
 heartbeat_email_every = "2m"

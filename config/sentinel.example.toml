@@ -121,6 +121,69 @@ title = "DKIM signing failures"
 window = "5m"
 transport_sensitive = true
 
+# Count-only patterns (no severity) feed log.pattern_count{pattern=…}, for
+# absence rules below.
+
+[[patterns]]
+name = "delivered"
+unit = "postfix/smtp"
+regex = 'status=sent'
+
+[[patterns]]
+name = "inbound"
+unit = "postfix/smtpd"
+regex = '^connect from '
+
+# ------------------------------------------------------- learning detectors
+# Log template mining (Drain). Lines become templates such as
+# "connect ECONNREFUSED <ip>:<num>"; new ones and spiking ones raise signals.
+
+[templates]
+enabled = true
+max_templates = 5000
+depth = 4                 # parse-tree depth (Drain)
+similarity = 0.5
+min_level = "warn"        # only warn+ templates can be "new" or spike
+warmup = "7d"             # no "new pattern" signals before this
+spike_warmup = "24h"      # a template must be this old to spike
+spike_factor = 10.0       # spike: 5-min rate > max(10 × baseline, floor)
+spike_floor_per_min = 10.0
+new_per_hour = 10         # cap on "new pattern" signals
+# Spiking or new templates matching these are crit (policy rejections).
+crit_regex = ['(?i)\b5\d\d\b.*\b(reputation|policy|blocked|blocklist|spamhaus)\b']
+
+# Seasonal baselines: hour-of-week median and MAD over 4 weeks; fires when the
+# robust z-score stays past `z` for `checks` one-minute checks. Built in:
+# error-rate on log.lines_per_s{level=error}.
+[[baselines]]
+name = "bounce-rate"
+series = "smtp.bounce_rate"          # from [[checks.http_json]] or a counter
+z = 4.0
+direction = "above"                   # above | below | both
+min_delta = 0.01                      # ignore tiny absolute moves
+checks = 3
+warmup = "7d"
+
+# Silence is an alert: `series` stays at zero for `window` while
+# `while_series` keeps moving.
+[[absence]]
+name = "delivery-absence"
+series = "log.pattern_count{pattern=delivered}"
+window = "10m"
+while_series = "log.pattern_count{pattern=inbound}"
+severity = "crit"
+title = "No deliveries while mail keeps arriving"
+transport_sensitive = true
+
+# Integrity: files, app directories and packages that change outside a
+# deploy window (limits.deploy_window_file) raise a warn.
+[changes]
+files = ["/etc/postfix/main.cf", "/etc/sentinel/sentinel.toml"]
+dirs = ["/srv/forward-email/current"]
+packages = true                       # dpkg status
+every = "5m"
+window = "30m"                        # how long a change keeps its incident open
+
 # -------------------------------------------------------------------- privacy
 
 [redact]
@@ -131,4 +194,6 @@ keep_ips = ["203.0.113.10", "2001:db8::10"]   # the fleet's own IPs stay readabl
 [limits]
 emails_per_hour = 30
 outbox_max = "64MB"
+# Deploy tooling writes the window's end (unix seconds or RFC 3339) here, or
+# touches an empty file for a 30-minute window.
 deploy_window_file = "/run/forward-email/deploying"

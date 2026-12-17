@@ -1,0 +1,6 @@
+host = "mx-replay"
+
+[transport.maildir]
+path = "/nonexistent"
+from = "sentinel@replay.invalid"
+to = "alerts@replay.invalid"

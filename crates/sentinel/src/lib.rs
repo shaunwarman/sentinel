@@ -12,9 +12,12 @@ pub mod incident;
 pub mod messages;
 pub mod metrics;
 pub mod outbox;
+pub mod pipeline;
 pub mod redact;
+pub mod replay;
 pub mod secrets;
 pub mod stats;
+pub mod templates;
 pub mod transport;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

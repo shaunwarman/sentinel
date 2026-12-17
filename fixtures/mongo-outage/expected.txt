@@ -1,0 +1,2 @@
+2025-12-01T01:00:40Z opened   [warn] New error pattern in forward-email-smtp: MongoServerSelectionError: Server selection timed out after <num> ms (+1 more) | new_template:t_4d5b2a65, new_template:t_592af180
+2025-12-01T01:25:00Z resolved [warn] New error pattern in forward-email-smtp: MongoServerSelectionError: Server selection timed out after <num> ms (+1 more) | new_template:t_4d5b2a65, new_template:t_592af180

@@ -323,12 +323,13 @@ fn title(rule: &RuleSpec, key: &str) -> String {
         .title
         .clone()
         .unwrap_or_else(|| format!("Rule {}", rule.name));
+    if key == rule.series {
+        return base;
+    }
+    // A pattern covers many label sets; say which one fired.
     match key.split_once('{') {
-        // A bare-name rule covers many label sets; say which one fired.
-        Some((_, labels)) if !rule.series.contains('{') => {
-            format!("{base} ({})", labels.trim_end_matches('}'))
-        }
-        _ => base,
+        Some((_, labels)) => format!("{base} ({})", labels.trim_end_matches('}')),
+        None => base,
     }
 }
 

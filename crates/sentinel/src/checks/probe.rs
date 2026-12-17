@@ -440,11 +440,14 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         tokio::spawn(async move {
-            for _ in 0..2 {
+            // The TLS-only probe hangs up after the handshake, so writes may
+            // fail; that's fine, keep serving.
+            loop {
                 let (s, _) = l.accept().await.unwrap();
-                let mut t = acceptor.accept(s).await.unwrap();
-                t.write_all(b"* OK IMAP ready\r\n").await.unwrap();
-                let _ = t.flush().await;
+                if let Ok(mut t) = acceptor.accept(s).await {
+                    let _ = t.write_all(b"* OK IMAP ready\r\n").await;
+                    let _ = t.flush().await;
+                }
             }
         });
         // Port isn't 993, so use the TLS-only probe for the handshake...

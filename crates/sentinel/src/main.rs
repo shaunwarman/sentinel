@@ -54,6 +54,31 @@ enum Cmd {
         #[command(flatten)]
         config: ConfigArgs,
     },
+    /// Run recorded journal exports through the detectors and print the
+    /// incidents that would be sent. Offline: sends nothing.
+    Replay {
+        /// Config to replay with (a plain TOML file; it is not signature-checked).
+        #[arg(long)]
+        config: PathBuf,
+        /// `journalctl --output=json` exports to replay.
+        #[arg(long = "journal", required = true, num_args = 1..)]
+        journals: Vec<PathBuf>,
+        /// Exports to learn from first (templates, baselines); output discarded.
+        #[arg(long, num_args = 1..)]
+        train: Vec<PathBuf>,
+        /// Start the template miner past its warm-up.
+        #[arg(long)]
+        warm: bool,
+        /// Keep the clock running this long after the last line.
+        #[arg(long, default_value = "1h", value_parser = humantime::parse_duration)]
+        tail: std::time::Duration,
+        /// Write the emails that would be sent to this maildir.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print each incident payload as a JSON line instead of a summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate this host's signing key pair (and optionally the fleet redaction key).
     Keygen {
         #[arg(long)]
@@ -113,10 +138,53 @@ fn main() -> Result<()> {
                 println!(
                     "pattern {:<17} [{}] unit={} window={} /{}/",
                     p.name,
-                    p.severity,
+                    p.severity.map_or("count".to_string(), |s| s.to_string()),
                     p.unit.as_deref().unwrap_or("*"),
                     humantime::format_duration(p.window),
                     p.regex
+                );
+            }
+            for b in c.baseline_specs() {
+                println!(
+                    "baseline {:<16} {:<28} z>{} {:?} checks={} warmup={}",
+                    b.name,
+                    b.series,
+                    b.z,
+                    b.direction,
+                    b.checks,
+                    humantime::format_duration(b.warmup)
+                );
+            }
+            for a in &c.absence {
+                println!(
+                    "absence {:<17} {} quiet {}{}",
+                    a.name,
+                    a.series,
+                    humantime::format_duration(a.window),
+                    a.while_series
+                        .as_ref()
+                        .map(|w| format!(" while {w} active"))
+                        .unwrap_or_default()
+                );
+            }
+            let t = &c.templates;
+            println!(
+                "templates {} max={} depth={} sim={} warmup={} spike={}x/floor {}/min",
+                if t.enabled { "on" } else { "off" },
+                t.max_templates,
+                t.depth,
+                t.similarity,
+                humantime::format_duration(t.warmup),
+                t.spike_factor,
+                t.spike_floor_per_min
+            );
+            if !c.changes.is_empty() {
+                println!(
+                    "changes every {}: {} file(s), {} dir(s), packages={}",
+                    humantime::format_duration(c.changes.every),
+                    c.changes.files.len(),
+                    c.changes.dirs.len(),
+                    c.changes.packages
                 );
             }
             for u in c.watched_units() {
@@ -164,6 +232,35 @@ fn main() -> Result<()> {
                     h.fields.len()
                 );
             }
+            Ok(())
+        }
+        Cmd::Replay {
+            config,
+            journals,
+            train,
+            warm,
+            tail,
+            out,
+            json,
+        } => {
+            let text = std::fs::read_to_string(&config)?;
+            let records = sentinel::replay::run(&sentinel::replay::Options {
+                config: sentinel::config::Config::parse(&text)?,
+                journals,
+                train,
+                warm,
+                tail: tail.as_secs() as i64,
+                out,
+                redact_key: vec![0; 32],
+            })?;
+            for r in &records {
+                if json {
+                    println!("{}", serde_json::to_string(&r.payload)?);
+                } else {
+                    println!("{}", r.line());
+                }
+            }
+            eprintln!("{} message(s) would be sent", records.len());
             Ok(())
         }
         Cmd::Keygen {

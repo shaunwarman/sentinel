@@ -1,0 +1,2 @@
+2025-12-01T00:50:40Z opened   [crit] No deliveries while mail keeps arriving | absence:delivery-absence
+2025-12-01T01:25:10Z resolved [crit] No deliveries while mail keeps arriving | absence:delivery-absence

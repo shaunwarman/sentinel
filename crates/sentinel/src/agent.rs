@@ -4,18 +4,19 @@
 //! → outbox → sender. The loop owns all mutable state; collectors talk to it
 //! over a bounded channel and the sender shares only the outbox.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use sentinel_proto::{AgentInfo, HeartbeatPayload, IncidentPayload, MessageType, Severity};
+use sentinel_proto::{AgentInfo, HeartbeatPayload, MessageType, Severity};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
+use crate::collect::changes::{in_deploy_window, ChangeWatcher};
 use crate::collect::files::FileTailer;
 use crate::collect::hardware::HardwareCollector;
 use crate::collect::journald::Journald;
@@ -23,21 +24,18 @@ use crate::collect::procfs::{self, ProcCollector};
 use crate::collect::systemd::SystemdCollector;
 use crate::collect::{Gauges, Intake};
 use crate::config::{ConfigSource, LoadedConfig, Mode};
-use crate::detect::pattern::PatternDetector;
-use crate::detect::rule::RuleDetector;
-use crate::event::{Event, Level};
-use crate::incident::{Book, EmitKind, Incident, IncidentBuilder, Timing};
-use crate::metrics::{key, MetricStore};
+use crate::event::Event;
+use crate::incident::{Book, EmitKind, Incident};
 use crate::outbox::Outbox;
+use crate::pipeline::Pipeline;
 use crate::redact::Redactor;
 use crate::secrets::{self, Secrets};
 use crate::stats::Stats;
 use crate::transport::{spawn_heartbeat_pinger, SendConfig, Sender};
-use crate::{messages, now_unix, rfc3339, VERSION};
+use crate::{messages, now_unix, VERSION};
 
 const TICK: Duration = Duration::from_secs(10);
-const SAMPLE_RING: usize = 500;
-const CONTEXT_WINDOW: i64 = 15 * 60;
+const SAVE_EVERY: i64 = 600;
 const EVENT_QUEUE: usize = 4096;
 const HARDWARE_EVERY: i64 = 60;
 
@@ -75,30 +73,19 @@ struct Agent {
     ev_tx: mpsc::Sender<Event>,
     workers: Option<Workers>,
     gauges: Gauges,
-    metrics: MetricStore,
+    pipe: Pipeline,
+    changes: Option<ChangeWatcher>,
+    last_changes: i64,
+    last_save: i64,
     proc: ProcCollector,
     last_proc: i64,
     hardware: HardwareCollector,
     last_hw: i64,
-    rules: RuleDetector,
-    patterns: PatternDetector,
-    incidents: IncidentBuilder,
-    samples: VecDeque<(i64, String)>,
-    log_counts: HashMap<(String, Level), u64>,
     last_tick: i64,
     started: i64,
     next_heartbeat: i64,
     last_lines_dropped: u64,
     next_drop_report: i64,
-}
-
-fn timing(c: &crate::config::Config) -> Timing {
-    Timing {
-        group_window: c.limits.group_window,
-        group_wait: c.limits.group_wait,
-        reopen_window: c.limits.reopen_window,
-        update_every: c.limits.update_every,
-    }
 }
 
 fn agent_info(l: &LoadedConfig) -> AgentInfo {
@@ -126,6 +113,11 @@ fn hardware(c: &crate::config::Config) -> HardwareCollector {
         sysfs: c.sources.hardware.sysfs.clone(),
         root_facts: c.sources.hardware.root_facts_dir.clone(),
     }
+}
+
+fn change_watcher(c: &crate::config::Config, state_dir: &Path) -> Option<ChangeWatcher> {
+    (!c.changes.is_empty())
+        .then(|| ChangeWatcher::new(c.changes.clone(), state_dir.join("changes.json")))
 }
 
 fn load_book(path: &Path) -> Book {
@@ -185,18 +177,18 @@ pub async fn run(opts: Options) -> Result<()> {
     let (ev_tx, mut ev_rx) = mpsc::channel(EVENT_QUEUE);
     let now = now_unix();
     let book_path = opts.state_dir.join("incidents.json");
+    let mut pipe = Pipeline::new(&cfg, load_book(&book_path), now)?;
+    pipe.load(&opts.state_dir, now);
     let mut agent = Agent {
-        incidents: IncidentBuilder::with_book(&cfg.host, timing(&cfg), load_book(&book_path)),
-        rules: RuleDetector::new(cfg.rule_specs()),
-        patterns: PatternDetector::new(cfg.pattern_specs())?,
+        pipe,
+        changes: change_watcher(&cfg, &opts.state_dir),
+        last_changes: 0,
+        last_save: now,
         proc: ProcCollector::new(cfg.sources.proc.mounts.clone()),
         last_proc: 0,
         hardware: hardware(&cfg),
         last_hw: 0,
         gauges: Gauges::default(),
-        metrics: MetricStore::default(),
-        samples: VecDeque::new(),
-        log_counts: HashMap::new(),
         last_tick: now,
         started: now,
         next_heartbeat: now + cfg.limits.heartbeat_email_every.as_secs() as i64,
@@ -253,6 +245,7 @@ pub async fn run(opts: Options) -> Result<()> {
     tracing::info!("shutting down");
     agent.status("stop", Severity::Info, "Sentinel stopping (signal).");
     agent.persist_incidents();
+    agent.save_learned();
     if let Some(w) = agent.workers.take() {
         w.stop().await;
     }
@@ -334,59 +327,44 @@ impl Agent {
     }
 
     fn on_event(&mut self, ev: Event) {
-        *self
-            .log_counts
-            .entry((ev.unit.clone(), ev.level))
-            .or_default() += 1;
         let ts = ev
             .ts
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let matched = self.patterns.observe(&ev, ts.max(now_unix() - 1));
-        if ev.level >= Level::Warn || matched {
-            if self.samples.len() == SAMPLE_RING {
-                self.samples.pop_front();
-            }
-            self.samples
-                .push_back((ts, format!("{} {}: {}", ev.unit, ev.level.as_str(), ev.msg)));
-        }
+        // Journal timestamps can lag; never let one land before the last tick.
+        self.pipe
+            .on_event(&ev, ts.clamp(self.last_tick - 60, now_unix()));
     }
 
     fn tick(&mut self) {
         let started = Instant::now();
         let now = now_unix();
-        let dt = (now - self.last_tick).max(1) as f64;
         self.last_tick = now;
         self.stats
             .last_tick
             .store(now, std::sync::atomic::Ordering::Relaxed);
 
-        for ((unit, level), n) in self.log_counts.iter_mut() {
-            let k = key(
-                "log.lines_per_s",
-                &[("unit", unit), ("level", level.as_str())],
-            );
-            self.metrics.record(&k, now, *n as f64 / dt);
-            *n = 0;
-        }
+        self.pipe.record_rates(now);
         if now - self.last_proc >= self.cfg().sources.proc.every.as_secs() as i64 {
-            self.proc.collect(&mut self.metrics, now);
+            self.proc.collect(&mut self.pipe.metrics, now);
             self.last_proc = now;
         }
         if self.cfg().sources.hardware.enabled && now - self.last_hw >= HARDWARE_EVERY {
-            self.hardware.collect(&mut self.metrics, now);
+            self.hardware.collect(&mut self.pipe.metrics, now);
             self.last_hw = now;
         }
-        self.gauges.flush(&mut self.metrics, now);
+        self.gauges.flush(&mut self.pipe.metrics, now);
+        self.poll_changes(now);
 
-        let mut signals = self.rules.evaluate(&self.metrics, now);
-        signals.extend(self.patterns.evaluate(now));
-        self.incidents.observe(&signals, now);
-        for emit in self.incidents.tick(now) {
+        for emit in self.pipe.detect(now) {
             self.send_incident(emit.kind, &emit.incident, now);
         }
-        if self.incidents.take_changed() {
+        if self.pipe.incidents.take_changed() {
             self.persist_incidents();
+        }
+        if now - self.last_save >= SAVE_EVERY {
+            self.last_save = now;
+            self.save_learned();
         }
 
         if now >= self.next_heartbeat {
@@ -402,8 +380,16 @@ impl Agent {
         Stats::set(&self.stats.outbox_depth, depth as u64);
         Stats::set(&self.stats.outbox_bytes, bytes);
         Stats::set(&self.stats.outbox_oldest_s, oldest.max(0) as u64);
-        Stats::set(&self.stats.series, self.metrics.len() as u64);
-        Stats::set(&self.stats.series_dropped, self.metrics.dropped_series);
+        Stats::set(&self.stats.series, self.pipe.metrics.len() as u64);
+        Stats::set(&self.stats.series_dropped, self.pipe.metrics.dropped_series);
+        Stats::set(
+            &self.stats.templates,
+            self.pipe.templates.miner.len() as u64,
+        );
+        Stats::set(
+            &self.stats.baseline_series,
+            self.pipe.baselines.tracked() as u64,
+        );
         Stats::set(
             &self.stats.detector_us,
             started.elapsed().as_micros() as u64,
@@ -411,8 +397,28 @@ impl Agent {
         self.notify.notify_one();
     }
 
+    fn poll_changes(&mut self, now: i64) {
+        let every = self.cfg().changes.every.as_secs() as i64;
+        let window = self.cfg().limits.deploy_window_file.clone();
+        let Some(w) = self.changes.as_mut() else {
+            return;
+        };
+        if now - self.last_changes < every {
+            return;
+        }
+        self.last_changes = now;
+        let found = w.poll(now, in_deploy_window(window.as_deref(), now));
+        self.pipe.note_changes(found);
+    }
+
+    fn save_learned(&self) {
+        if let Err(e) = self.pipe.save(&self.opts.state_dir) {
+            tracing::warn!(error = %e, "cannot persist templates and baselines");
+        }
+    }
+
     fn send_incident(&mut self, kind: EmitKind, inc: &Incident, now: i64) {
-        let payload = self.incident_payload(inc, now);
+        let payload = self.pipe.incident_payload(inc, now);
         let mt = match kind {
             EmitKind::Opened => MessageType::IncidentOpened,
             EmitKind::Updated => MessageType::IncidentUpdated,
@@ -433,72 +439,7 @@ impl Agent {
             });
         tracing::info!(id = %inc.id, kind = mt.as_str(), severity = %inc.severity, title = %inc.title, "incident");
         if kind == EmitKind::Opened {
-            self.incidents.set_root_message_id(&inc.id, msg_id);
-        }
-    }
-
-    fn incident_payload(&self, inc: &Incident, now: i64) -> IncidentPayload {
-        let signals: Vec<_> = inc.signals_by_recency().into_iter().collect();
-        let mut series = BTreeMap::new();
-        for s in &signals {
-            if let Some(k) = &s.series {
-                series.insert(
-                    k.clone(),
-                    self.metrics.range_step(k, now - CONTEXT_WINDOW, 60),
-                );
-            }
-        }
-        let samples: Vec<String> = {
-            let recent: Vec<&String> = self
-                .samples
-                .iter()
-                .filter(|(t, _)| now - t <= CONTEXT_WINDOW)
-                .map(|(_, s)| s)
-                .collect();
-            let skip = recent.len().saturating_sub(sentinel_proto::MAX_SAMPLES);
-            recent.into_iter().skip(skip).cloned().collect()
-        };
-        let mut context = BTreeMap::new();
-        for (name, k) in [
-            ("load1", "load.1"),
-            ("load5", "load.5"),
-            ("uptime_s", "host.uptime_s"),
-            ("mem_used_ratio", "mem.used_ratio"),
-            ("cpu_used_ratio", "cpu.used_ratio"),
-        ] {
-            if let Some((_, v)) = self.metrics.latest(k) {
-                context.insert(
-                    name.to_string(),
-                    serde_json::json!(crate::metrics::round4(v)),
-                );
-            }
-        }
-        context.insert("signals".into(), serde_json::json!(inc.signals.len()));
-        IncidentPayload {
-            id: inc.id.clone(),
-            fingerprint: inc.fingerprint.clone(),
-            severity: inc.severity,
-            title: inc.title.clone(),
-            opened_at: rfc3339(inc.opened_at.unwrap_or(inc.first_signal_at)),
-            resolved_at: inc.resolved_at.map(rfc3339),
-            reopened: inc.reopened,
-            signals: signals
-                .iter()
-                .map(|s| sentinel_proto::SignalPayload {
-                    detector: s.detector.clone(),
-                    key: s.key.clone(),
-                    severity: s.severity,
-                    series: s.series.clone(),
-                    value: crate::metrics::round4(s.value),
-                    expected: s.expected,
-                    z: s.z,
-                })
-                .collect(),
-            templates: vec![],
-            samples,
-            context,
-            changes: vec![],
-            series,
+            self.pipe.incidents.set_root_message_id(&inc.id, msg_id);
         }
     }
 
@@ -522,7 +463,7 @@ impl Agent {
         let hb = HeartbeatPayload {
             uptime_s: (now - self.started).max(0) as u64,
             interval_s: every,
-            open_incidents: self.incidents.active().len() as u32,
+            open_incidents: self.pipe.incidents.active().len() as u32,
             stats: self.stats.snapshot(),
         };
         let (info, shadow) = (self.info.clone(), self.cfg().mode == Mode::Shadow);
@@ -575,11 +516,9 @@ impl Agent {
 
     fn persist_incidents(&mut self) {
         let path = self.opts.state_dir.join("incidents.json");
-        let tmp = path.with_extension("json.tmp");
-        let res = serde_json::to_vec(self.incidents.book())
+        let res = serde_json::to_vec(self.pipe.incidents.book())
             .map_err(anyhow::Error::from)
-            .and_then(|b| fs::write(&tmp, b).map_err(Into::into))
-            .and_then(|_| fs::rename(&tmp, &path).map_err(Into::into));
+            .and_then(|b| crate::pipeline::write_atomic(&path, &b).map_err(Into::into));
         if let Err(e) = res {
             tracing::warn!(error = %e, "cannot persist incident state");
         }
@@ -644,13 +583,14 @@ impl Agent {
         if c.host != old.config.host {
             tracing::warn!(old = %old.config.host, new = %c.host, "host name changed");
         }
-        self.rules.set_rules(c.rule_specs());
-        match PatternDetector::new(c.pattern_specs()) {
-            Ok(p) => self.patterns = p,
-            Err(e) => tracing::error!(error = %e, "patterns rejected; keeping the previous ones"),
+        if let Err(e) = self.pipe.reconfigure(&c) {
+            tracing::error!(error = %e, "detectors rejected; keeping the previous ones");
+        }
+        match (&mut self.changes, c.changes.is_empty()) {
+            (Some(w), false) => w.set_config(c.changes.clone()),
+            _ => self.changes = change_watcher(&c, &self.opts.state_dir),
         }
         self.hardware = hardware(&c);
-        self.incidents.timing = timing(&c);
         self.proc.set_mounts(c.sources.proc.mounts.clone());
         self.outbox.lock().expect("outbox lock").set_limits(
             c.limits.outbox_max.0,

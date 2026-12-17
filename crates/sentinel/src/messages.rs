@@ -181,18 +181,146 @@ fn incident_text(agent: &AgentInfo, seq: u64, verb: &str, inc: &IncidentPayload)
 
 /// Trim samples, then series, until the payload fits its budget.
 pub fn fit(inc: &mut IncidentPayload) {
+    // Bound every free-text field first, so measuring is cheap...
+    clip(&mut inc.title, MAX_TITLE);
     inc.samples.truncate(sentinel_proto::MAX_SAMPLES);
-    let size = |i: &IncidentPayload| serde_json::to_vec(i).map(|v| v.len()).unwrap_or(usize::MAX);
-    while size(inc) > PAYLOAD_BUDGET && !inc.samples.is_empty() {
-        let keep = inc.samples.len() / 2;
-        inc.samples.truncate(keep);
+    for x in &mut inc.samples {
+        clip(x, MAX_SAMPLE);
     }
-    while size(inc) > PAYLOAD_BUDGET && !inc.series.is_empty() {
-        let last = inc.series.keys().next_back().cloned().expect("non-empty");
-        inc.series.remove(&last);
+    for t in &mut inc.templates {
+        clip(&mut t.text, MAX_TEMPLATE_TEXT);
     }
-    while size(inc) > PAYLOAD_BUDGET && inc.signals.len() > 1 {
-        inc.signals.pop();
+    for s in &mut inc.signals {
+        clip(&mut s.key, MAX_KEY);
+        if let Some(k) = &mut s.series {
+            clip(k, MAX_KEY);
+        }
+    }
+    for c in &mut inc.changes {
+        if let Some(o) = c.as_object_mut() {
+            for v in o.values_mut() {
+                if let serde_json::Value::String(t) = v {
+                    clip(t, MAX_SAMPLE);
+                }
+            }
+        }
+    }
+    // ...then measure each element once and drop the least useful until it
+    // fits: samples (newest kept), series, changes, templates, extra signals.
+    let len = |v: &dyn erased::Len| v.json_len() + 1;
+    let mut total = json_len(inc);
+    while total > PAYLOAD_BUDGET && !inc.samples.is_empty() {
+        total -= len(&inc.samples.remove(0));
+    }
+    while total > PAYLOAD_BUDGET && !inc.series.is_empty() {
+        let (k, v) = inc.series.pop_last().expect("non-empty");
+        total -= len(&k) + len(&v);
+    }
+    while total > PAYLOAD_BUDGET && !inc.changes.is_empty() {
+        total -= len(&inc.changes.pop().expect("non-empty"));
+    }
+    while total > PAYLOAD_BUDGET && !inc.templates.is_empty() {
+        total -= len(&inc.templates.pop().expect("non-empty"));
+    }
+    while total > PAYLOAD_BUDGET && inc.signals.len() > 1 {
+        total -= len(&inc.signals.pop().expect("non-empty"));
+    }
+    while total > PAYLOAD_BUDGET && !inc.context.is_empty() {
+        let (k, v) = inc.context.pop_last().expect("non-empty");
+        total -= len(&k) + len(&v);
+    }
+}
+
+fn json_len<T: serde::Serialize + ?Sized>(v: &T) -> usize {
+    serde_json::to_vec(v).map_or(usize::MAX / 2, |b| b.len())
+}
+
+mod erased {
+    pub trait Len {
+        fn json_len(&self) -> usize;
+    }
+    impl<T: serde::Serialize> Len for T {
+        fn json_len(&self) -> usize {
+            super::json_len(self)
+        }
+    }
+}
+
+const MAX_SAMPLE: usize = 2048;
+const MAX_KEY: usize = 512;
+const MAX_TITLE: usize = 200;
+const MAX_TEMPLATE_TEXT: usize = 1024;
+
+fn clip(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push('…');
+    }
+}
+
+/// Build and render an incident whose every text field is `text`: either a
+/// message under the cap or a clean error, never a panic. For fuzzing.
+#[doc(hidden)]
+pub fn fuzz_render(text: &str) {
+    use sentinel_proto::{SignalPayload, TemplatePayload};
+    let info = AgentInfo {
+        host: "fuzz".into(),
+        version: "0".into(),
+        config: text.into(),
+    };
+    let inc = IncidentPayload {
+        id: "01J".into(),
+        fingerprint: "b3:x".into(),
+        severity: Severity::Crit,
+        title: text.into(),
+        opened_at: text.into(),
+        resolved_at: None,
+        reopened: 0,
+        signals: vec![SignalPayload {
+            detector: "fuzz".into(),
+            key: text.into(),
+            severity: Severity::Warn,
+            series: Some(text.into()),
+            value: 1.0,
+            expected: None,
+            z: None,
+        }],
+        templates: vec![
+            TemplatePayload {
+                id: "t".into(),
+                text: text.repeat(4),
+                count_15m: 1,
+                first_seen: text.into()
+            };
+            10
+        ],
+        samples: vec![text.into(); 60],
+        context: BTreeMap::from([(text.into(), serde_json::json!(text))]),
+        changes: vec![serde_json::json!({"what": text, "detail": text}); 20],
+        series: BTreeMap::new(),
+    };
+    let msg = incident(
+        &info,
+        true,
+        1,
+        MessageType::IncidentOpened,
+        inc,
+        Some("<r@h>".into()),
+        false,
+    );
+    let key = sentinel_proto::SigningKey::from_bytes(&[7; 32]);
+    let signed = crate::transport::mime::sign(&msg, "2026-12-16T00:00:00Z", &key);
+    let addrs = crate::transport::mime::Addresses::parse("a@b.example", "c@d.example")
+        .expect("static addresses");
+    if let Ok(m) = crate::transport::mime::render(&msg, &signed, &addrs) {
+        assert!(
+            m.formatted().len() < 96 * 1024,
+            "rendered message too large"
+        );
     }
 }
 

@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 pub struct Stats {
     pub lines_read: AtomicU64,
     pub lines_dropped: AtomicU64,
+    pub lines_sampled: AtomicU64,
+    pub templates: AtomicU64,
+    pub baseline_series: AtomicU64,
     pub lines_truncated: AtomicU64,
     pub lines_unparsed: AtomicU64,
     pub collector_restarts: AtomicU64,
@@ -48,6 +51,9 @@ impl Stats {
         [
             ("lines_read", g(&self.lines_read)),
             ("lines_dropped", g(&self.lines_dropped)),
+            ("lines_sampled", g(&self.lines_sampled)),
+            ("templates", g(&self.templates)),
+            ("baseline_series", g(&self.baseline_series)),
             ("lines_truncated", g(&self.lines_truncated)),
             ("lines_unparsed", g(&self.lines_unparsed)),
             ("collector_restarts", g(&self.collector_restarts)),

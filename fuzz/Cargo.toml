@@ -1,0 +1,40 @@
+# cargo-fuzz targets. Needs nightly:  cargo +nightly fuzz run journal_record
+[package]
+name = "sentinel-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sentinel = { path = "../crates/sentinel" }
+sentinel-proto = { path = "../crates/sentinel-proto" }
+
+[workspace]
+
+[[bin]]
+name = "journal_record"
+path = "fuzz_targets/journal_record.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "app_line"
+path = "fuzz_targets/app_line.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "template_miner"
+path = "fuzz_targets/template_miner.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "mime_builder"
+path = "fuzz_targets/mime_builder.rs"
+test = false
+doc = false

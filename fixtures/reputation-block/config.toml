@@ -1,0 +1,9 @@
+host = "mx-replay"
+
+[transport.maildir]
+path = "/nonexistent"
+from = "sentinel@replay.invalid"
+to = "alerts@replay.invalid"
+
+[templates]
+spike_warmup = "2h"

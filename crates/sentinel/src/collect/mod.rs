@@ -1,6 +1,7 @@
 //! Collectors: journald (units and kernel), tailed files, /proc, sysfs
 //! hardware, root facts, and systemd over D-Bus.
 
+pub mod changes;
 pub mod files;
 pub mod hardware;
 pub mod journald;
@@ -26,9 +27,48 @@ pub struct Intake {
     pub stats: Arc<Stats>,
     pub tx: mpsc::Sender<Event>,
     pub line_max: usize,
-    pub lines_per_sec: u32,
+    sampler: Sampler,
+    /// Weight for the line just admitted: 1 normally, `STORM_SAMPLE` in a storm.
+    weight: u32,
+}
+
+/// In a storm, one line in this many is kept and stands for the rest.
+pub const STORM_SAMPLE: u32 = 50;
+
+/// Storm mode: past `lines_per_sec` in one second, only every
+/// `STORM_SAMPLE`th line is admitted, carrying that weight, so rates and
+/// template counts stay close to the truth while parsing work stays bounded.
+#[derive(Debug, Clone)]
+pub struct Sampler {
+    lines_per_sec: u32,
     second: i64,
     in_second: u32,
+}
+
+impl Sampler {
+    pub fn new(lines_per_sec: u32) -> Self {
+        Self {
+            lines_per_sec: lines_per_sec.max(1),
+            second: i64::MIN,
+            in_second: 0,
+        }
+    }
+
+    /// The weight to give this line, or None to skip it.
+    pub fn admit(&mut self, now: i64) -> Option<u32> {
+        if now != self.second {
+            self.second = now;
+            self.in_second = 0;
+        }
+        self.in_second = self.in_second.saturating_add(1);
+        if self.in_second <= self.lines_per_sec {
+            Some(1)
+        } else if (self.in_second - self.lines_per_sec) % STORM_SAMPLE == 0 {
+            Some(STORM_SAMPLE)
+        } else {
+            None
+        }
+    }
 }
 
 impl Intake {
@@ -44,26 +84,28 @@ impl Intake {
             stats,
             tx,
             line_max,
-            lines_per_sec,
-            second: 0,
-            in_second: 0,
+            sampler: Sampler::new(lines_per_sec),
+            weight: 1,
         }
     }
 
-    /// Count one raw line; false if it is over the rate and must be dropped.
+    /// Count one raw line; false if storm sampling skips it.
     pub fn admit(&mut self) -> bool {
+        self.admit_at(now_unix())
+    }
+
+    fn admit_at(&mut self, now: i64) -> bool {
         Stats::inc(&self.stats.lines_read);
-        let now = now_unix();
-        if now != self.second {
-            self.second = now;
-            self.in_second = 0;
+        match self.sampler.admit(now) {
+            Some(w) => {
+                self.weight = w;
+                true
+            }
+            None => {
+                Stats::inc(&self.stats.lines_sampled);
+                false
+            }
         }
-        self.in_second += 1;
-        if self.in_second > self.lines_per_sec {
-            Stats::inc(&self.stats.lines_dropped);
-            return false;
-        }
-        true
     }
 
     pub fn push(&self, mut ev: Event) {
@@ -71,6 +113,7 @@ impl Intake {
             Stats::inc(&self.stats.lines_truncated);
             ev.msg = truncate(ev.msg, self.line_max);
         }
+        ev.weight = self.weight;
         ev.msg = self.redactor.redact(&ev.msg);
         for v in ev.fields.values_mut() {
             *v = self.redactor.redact(v);
@@ -119,5 +162,31 @@ impl Gauges {
             .expect("gauges lock")
             .get(key)
             .map(|g| g.value)
+    }
+}
+
+#[cfg(test)]
+mod intake_tests {
+    use super::*;
+
+    #[test]
+    fn storm_sampling_keeps_weighted_one_in_n() {
+        let (tx, _rx) = mpsc::channel(1);
+        let r = Arc::new(Redactor::new(vec![0; 32], &[]).unwrap());
+        let mut i = Intake::new(r, Arc::new(Stats::default()), tx, 1024, 100);
+        let mut weight = 0u64;
+        for _ in 0..10_100 {
+            if i.admit_at(7) {
+                weight += i.weight as u64;
+            }
+        }
+        assert_eq!(weight, 10_100, "weights account for every line");
+        assert_eq!(
+            i.stats
+                .lines_sampled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            10_000 - 200
+        );
+        assert!(i.admit_at(8) && i.weight == 1, "next second starts fresh");
     }
 }

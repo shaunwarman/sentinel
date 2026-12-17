@@ -27,7 +27,7 @@ fn builtin(
         name: name.into(),
         regex: regex.into(),
         unit: unit.map(Into::into),
-        severity,
+        severity: Some(severity),
         title: Some(title.into()),
         window: Duration::from_secs(window_s),
         min_count: 1,
@@ -69,6 +69,8 @@ pub struct PatternDetector {
     specs: Vec<PatternConfig>,
     set: RegexSet,
     hits: HashMap<(usize, String), VecDeque<i64>>,
+    /// Weighted matches per spec since the last `take_counts`.
+    counts: Vec<u64>,
 }
 
 impl PatternDetector {
@@ -79,6 +81,7 @@ impl PatternDetector {
         }
         let set = RegexSet::new(specs.iter().map(|s| s.regex.as_str()))?;
         Ok(Self {
+            counts: vec![0; specs.len()],
             specs,
             set,
             hits: HashMap::new(),
@@ -97,13 +100,27 @@ impl PatternDetector {
                 continue;
             }
             let q = self.hits.entry((i, ev.unit.clone())).or_default();
-            if q.len() == MAX_HITS {
-                q.pop_front();
+            for _ in 0..ev.weight.clamp(1, MAX_HITS as u32) {
+                if q.len() == MAX_HITS {
+                    q.pop_front();
+                }
+                q.push_back(ts);
             }
-            q.push_back(ts);
+            self.counts[i] += ev.weight.max(1) as u64;
             any = true;
         }
         any
+    }
+
+    /// Matches per pattern since the last call (zeros included, so absence
+    /// rules see a series that went quiet), for `log.pattern_count{pattern}`.
+    pub fn take_counts(&mut self) -> Vec<(&str, u64)> {
+        let counts = std::mem::replace(&mut self.counts, vec![0; self.specs.len()]);
+        self.specs
+            .iter()
+            .map(|s| s.name.as_str())
+            .zip(counts)
+            .collect()
     }
 
     pub fn evaluate(&mut self, now: i64) -> Vec<Signal> {
@@ -115,7 +132,7 @@ impl PatternDetector {
                 q.pop_front();
             }
             let n = q.len() as u64;
-            if n > 0 && n >= spec.min_count {
+            if let Some(severity) = spec.severity.filter(|_| n > 0 && n >= spec.min_count) {
                 let base = spec
                     .title
                     .clone()
@@ -123,7 +140,7 @@ impl PatternDetector {
                 out.push(Signal {
                     detector: "pattern",
                     key: format!("{}:{unit}", spec.name),
-                    severity: spec.severity,
+                    severity,
                     series: None,
                     value: n as f64,
                     expected: Some(spec.min_count as f64),
@@ -151,6 +168,7 @@ mod tests {
             level: Level::Error,
             msg: msg.into(),
             fields: Default::default(),
+            weight: 1,
         }
     }
 

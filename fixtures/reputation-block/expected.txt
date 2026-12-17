@@ -1,0 +1,2 @@
+2025-12-01T04:34:40Z opened   [crit] Spike in postfix/smtp: to=<<email>>, status=bounced (host outlook-com.olc.protection.outlook.com[<ip>] said: 554 5.7.1 Service unavai… | template_spike:t_5c6591e0
+2025-12-01T04:58:10Z resolved [crit] Spike in postfix/smtp: to=<<email>>, status=bounced (host outlook-com.olc.protection.outlook.com[<ip>] said: 554 5.7.1 Service unavai… | template_spike:t_5c6591e0
